@@ -4,13 +4,27 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Lock {
     /// Aturan bawaan, tidak bisa dimatikan dari aplikasi.
-    System(String),
+    System(Arc<str>),
     /// Aturan milik pengguna, bisa diubah di tab Aturan.
-    User(String),
+    User(Arc<str>),
+}
+
+/// Alasan dan nama kategori yang sama dipakai ribuan file, jadi cukup disimpan sekali.
+pub fn intern(s: &str) -> Arc<str> {
+    thread_local!(static T: std::cell::RefCell<std::collections::HashSet<Arc<str>>> = Default::default());
+    T.with_borrow_mut(|t| match t.get(s) {
+        Some(a) => a.clone(),
+        None => {
+            let a: Arc<str> = s.into();
+            t.insert(a.clone());
+            a
+        }
+    })
 }
 
 impl Lock {
@@ -42,13 +56,25 @@ pub struct Config {
     pub in_use_folders: BTreeSet<String>,
     pub keep_words: Vec<String>,
     pub keep_exts: Vec<String>,
+    /// Tiga pilihan ini mati secara bawaan: file-nya cuma diberi peringatan, tidak dikunci.
     pub lock_projects: bool,
-    /// Isi folder aplikasi terpasang, dan drive sistem di luar C:\Users.
     pub lock_apps: bool,
+    pub lock_docs: bool,
+    /// Versi aturan; 0 kalau pengaturan berasal dari versi lama.
+    #[serde(default)]
+    pub rules_v: u8,
     pub lock_recent_days: u32,
     /// 0 = detail; 1, 2, 3 = thumbnail kecil, sedang, besar
     pub view: u8,
     pub sort: u8,
+    /// Tampilkan folder dulu, baru isinya
+    pub by_folder: bool,
+    /// Langsung ke folder tempat filenya, tanpa lewat folder utama
+    pub flat: bool,
+    /// 0 = terang, 1 = gelap, 2 = ikut Windows
+    pub theme: u8,
+    /// Ingatkan kalau sisa ruang drive di bawah sekian persen
+    pub low_pct: u32,
 }
 
 fn list(s: &str) -> Vec<String> {
@@ -66,14 +92,14 @@ impl Default for Config {
         Config {
             folders: vec![],
             categories: vec![
-                cat("Dokumen", [47, 111, 208], "pdf doc docx xls xlsx csv ppt pptx txt md rtf odt ods odp epub"),
-                cat("Foto", [214, 90, 49], "jpg jpeg png gif webp bmp heic tif tiff raw cr2 nef arw"),
-                cat("Video", [142, 68, 173], "mp4 mkv mov avi webm m4v wmv flv 3gp"),
-                cat("Audio", [22, 138, 120], "mp3 wav m4a aac flac ogg opus wma"),
-                cat("Desain", [200, 52, 110], "psd ai svg fig afdesign afphoto afpub xd indd prproj aep drp"),
-                cat("Kode", [72, 84, 104], "rs py js ts php java kt dart c cpp h cs go html css json sql ipynb sh yml yaml xml"),
-                cat("Installer", [180, 120, 10], "exe msi msix appx apk iso"),
-                cat("Arsip", [120, 94, 60], "zip rar 7z tar gz bz2 xz"),
+                cat("Dokumen", [0, 122, 255], "pdf doc docx xls xlsx csv ppt pptx txt md rtf odt ods odp epub"),
+                cat("Foto", [255, 149, 0], "jpg jpeg png gif webp bmp heic tif tiff raw cr2 nef arw"),
+                cat("Video", [175, 82, 222], "mp4 mkv mov avi webm m4v wmv flv 3gp"),
+                cat("Audio", [255, 45, 85], "mp3 wav m4a aac flac ogg opus wma"),
+                cat("Desain", [88, 86, 214], "psd ai svg fig afdesign afphoto afpub xd indd prproj aep drp"),
+                cat("Kode", [48, 176, 199], "rs py js ts php java kt dart c cpp h cs go html css json sql ipynb sh yml yaml xml"),
+                cat("Installer", [52, 199, 89], "exe msi msix appx apk iso"),
+                cat("Arsip", [162, 132, 94], "zip rar 7z tar gz bz2 xz"),
             ],
             overrides: BTreeMap::new(),
             in_use_files: BTreeSet::new(),
@@ -83,15 +109,22 @@ impl Default for Config {
                 .map(|s| s.to_string())
                 .collect(),
             keep_exts: list("kdbx key pem ppk pfx p12 jks keystore vdi vmdk vhdx vbox"),
-            lock_projects: true,
-            lock_apps: true,
+            lock_projects: false,
+            lock_apps: false,
+            lock_docs: false,
+            rules_v: RULES_V,
             lock_recent_days: 0,
             view: 0,
             sort: 0,
+            by_folder: false,
+            flat: false,
+            theme: 0,
+            low_pct: 10,
         }
     }
 }
 
+pub const RULES_V: u8 = 2;
 pub const NO_CATEGORY: &str = "Lainnya";
 
 /// Huruf kecil, pemisah "/", tanpa awalan \\?\ dan tanpa "/" di akhir.
@@ -156,7 +189,9 @@ const SYS_TOP: &[&str] = &[
     "$recycle.bin", "system volume information", "perflogs", "msocache", "$winreagent", "$windows.~bt",
     "$windows.~ws", "config.msi", "documents and settings",
 ];
-const SYS_EXT: &[&str] = &["sys", "dll", "drv", "efi", "ocx", "cpl", "mui", "cat"];
+const SYS_EXT: &[&str] = &["sys", "drv", "efi"];
+/// Folder alat yang lazim dipasang langsung di akar drive.
+pub const TOOL_DIRS: &[&str] = &["xampp", "laragon", "wamp", "wamp64", "msys64", "mingw", "mingw64", "flutter", "android", "composer", "nodejs", "tools"];
 
 /// Folder sistem atau folder pengaturan aplikasi: tidak dipindai dan tidak bisa dihapus.
 pub fn system_dir(n: &str, sys: &SysPaths) -> Option<String> {
@@ -216,25 +251,47 @@ pub struct Facts<'a> {
     pub age_days: Option<i64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind { App, Project, Doc }
+
+/// Hal yang perlu diketahui sebelum menghapus. Tidak mengunci, kecuali diminta di tab Aturan.
+pub fn caution(f: &Facts, cfg: &Config) -> Option<(Kind, String)> {
+    let parts: Vec<&str> = f.path.split('/').filter(|p| !p.is_empty()).collect();
+    let name = parts.last().copied().unwrap_or("");
+    if let Some(w) = cfg.keep_words.iter().find(|w| has_word(name, w)) {
+        return Some((Kind::Doc, format!("Mungkin penting: \"{w}\"")));
+    }
+    let ext = ext_of(f.path);
+    if cfg.keep_exts.iter().any(|e| e == ext) {
+        return Some((Kind::Doc, format!("Mungkin penting: .{ext}")));
+    }
+    let tool = parts.len() > 2 && parts[0].ends_with(':') && (TOOL_DIRS.contains(&parts[1]) || parts[1].starts_with("python"));
+    if f.in_app || tool || ext == "dll" {
+        return Some((Kind::App, "Bagian dari aplikasi".into()));
+    }
+    f.in_project.then(|| (Kind::Project, "Bagian dari proyek kode".into()))
+}
+
 pub fn check(f: &Facts, cfg: &Config, sys: &SysPaths) -> Option<Lock> {
     let n = f.path;
-    let s = |m: &str| Some(Lock::System(m.to_string()));
+    let s = |m: &str| Some(Lock::System(intern(m)));
     if n.split('/').any(|p| p == "..") || n.is_empty() {
         return s("Alamat file tidak jelas");
     }
     if let Some(r) = system_dir(n, sys) {
-        return Some(Lock::System(r));
+        return Some(Lock::System(intern(&r)));
     }
     let parts: Vec<&str> = n.split('/').filter(|p| !p.is_empty()).collect();
-    if parts.len() == 2 && parts[0].ends_with(':') {
-        return s("File di akar drive");
+    if parts.len() == 2 && parts[0].ends_with(':') && (parts[1].starts_with("boot") || parts[1].starts_with("dumpstack")) {
+        return s("File untuk menyalakan Windows");
     }
     if f.system_attr {
         return s("Ditandai Windows sebagai file sistem");
     }
     if let Some((parent, _)) = n.rsplit_once('/') {
-        if parent == sys.home {
-            return s("File pengaturan di folder akun");
+        let name = parts.last().copied().unwrap_or("");
+        if parent == sys.home && (name.starts_with('.') || name.starts_with("ntuser")) {
+            return s("File pengaturan akun Windows");
         }
     }
     if hidden_config_dir(n) {
@@ -242,33 +299,20 @@ pub fn check(f: &Facts, cfg: &Config, sys: &SysPaths) -> Option<Lock> {
     }
     let ext = ext_of(n);
     if SYS_EXT.contains(&ext) {
-        return s("Komponen program");
+        return s("Driver atau file sistem");
     }
 
-    let u = |m: String| Some(Lock::User(m));
+    let u = |m: String| Some(Lock::User(intern(&m)));
     if cfg.in_use_files.contains(n) {
         return u("Kamu tandai Dipakai".into());
     }
     if let Some(d) = cfg.in_use_folders.iter().find(|d| inside(n, d)) {
         return u(format!("Di folder Dipakai: {}", d.rsplit('/').next().unwrap_or(d)));
     }
-    let name = parts.last().copied().unwrap_or("");
-    if let Some(w) = cfg.keep_words.iter().find(|w| has_word(name, w)) {
-        return u(format!("Nama mengandung \"{w}\""));
-    }
-    if cfg.keep_exts.iter().any(|e| e == ext) {
-        return u(format!("Jenis .{ext} dilindungi"));
-    }
-    if cfg.lock_projects && f.in_project {
-        return u("Bagian dari proyek kode".into());
-    }
-    if cfg.lock_apps {
-        if f.in_app {
-            return u("Bagian dari aplikasi terpasang".into());
-        }
-        let drive = sys.home.split('/').next().unwrap_or("");
-        if drive.ends_with(':') && parts[0] == drive && parts.get(1) != Some(&"users") {
-            return u("Di luar folder akunmu".into());
+    if let Some((kind, m)) = caution(f, cfg) {
+        let on = match kind { Kind::App => cfg.lock_apps, Kind::Project => cfg.lock_projects, Kind::Doc => cfg.lock_docs };
+        if on {
+            return Some(Lock::User(intern(&m)));
         }
     }
     if cfg.lock_recent_days > 0 {
@@ -346,12 +390,10 @@ mod tests {
             "C:\\Users\\Lain\\AppData\\Roaming\\x.json",
             "C:\\Users\\Budi\\AppData\\Roaming\\x.json",
             "C:\\pagefile.sys",
-            "D:\\apa.txt",
             "C:\\Users\\Budi\\.gitconfig",
             "C:\\Users\\Budi\\NTUSER.DAT",
             "C:\\Users\\Budi\\.ssh\\id_rsa",
             "C:\\Users\\Budi\\Documents\\web\\.git\\config",
-            "C:\\Users\\Budi\\Downloads\\tool\\lib.DLL",
             "C:\\Users\\Budi\\Downloads\\..\\..\\x.txt",
         ] {
             assert!(is_sys(p), "{p}");
@@ -365,6 +407,11 @@ mod tests {
             "C:\\Users\\Budi\\Downloads\\film.mp4",
             "C:\\Users\\Budi\\Documents\\windows\\catatan.txt",
             "D:\\Foto\\a.jpg",
+            "D:\\apa.txt",
+            "C:\\lab\\PNET_4.2.10.ova",
+            "C:\\Users\\Budi\\web\\storage\\logs\\laravel.log",
+            "C:\\Users\\Budi\\Downloads\\tool\\lib.DLL",
+            "C:\\Users\\Budi\\Documents\\scan-ktp.jpg",
         ] {
             assert_eq!(lock(p, &Config::default()), None, "{p}");
         }
@@ -380,21 +427,29 @@ mod tests {
     }
 
     #[test]
-    fn apps_and_outside_users() {
+    fn cautions_warn_but_do_not_lock() {
         let mut c = Config::default();
-        assert!(matches!(lock("C:\\xampp\\php\\php.ini", &c), Some(Lock::User(_))));
-        assert!(matches!(lock("C:\\WindowsKu\\a.txt", &c), Some(Lock::User(_))));
         let n = norm("D:\\Games\\x\\data.pak");
         let f = Facts { path: &n, system_attr: false, in_project: false, in_app: true, age_days: Some(9) };
-        assert!(check(&f, &c, &sys()).is_some());
-        c.lock_apps = false;
-        assert!(check(&f, &c, &sys()).is_none());
-        assert_eq!(lock("C:\\WindowsKu\\a.txt", &c), None);
+        assert_eq!(check(&f, &c, &sys()), None);
+        assert_eq!(caution(&f, &c).unwrap().0, Kind::App);
+        c.lock_apps = true;
+        assert!(matches!(check(&f, &c, &sys()), Some(Lock::User(_))));
+        let n = norm("C:\\xampp\\mysql\\data\\ibdata1");
+        assert!(caution(&Facts { path: &n, in_app: false, ..f }, &c).is_some());
+        let n = norm("C:\\lab\\PNET_4.2.10.ova");
+        assert!(caution(&Facts { path: &n, in_app: false, ..f }, &c).is_none());
+    }
+
+    #[test]
+    fn old_settings_are_recognised() {
+        let c: Config = serde_json::from_str(r#"{"lock_projects":true}"#).unwrap();
+        assert_eq!(c.rules_v, 0);
     }
 
     #[test]
     fn user_rules() {
-        let mut c = Config::default();
+        let mut c = Config { lock_docs: true, ..Config::default() };
         let user = |p: &str, c: &Config| matches!(lock(p, c), Some(Lock::User(_)));
         assert!(user("C:\\Users\\Budi\\Documents\\Skripsi_BAB1.docx", &c));
         assert!(user("C:\\Users\\Budi\\Documents\\scan-KTP.jpg", &c));
@@ -411,7 +466,7 @@ mod tests {
 
     #[test]
     fn project_and_recent() {
-        let mut c = Config::default();
+        let mut c = Config { lock_projects: true, ..Config::default() };
         let n = norm("D:\\web\\index.php");
         let mut f = Facts { path: &n, system_attr: false, in_project: true, in_app: false, age_days: Some(2) };
         assert!(check(&f, &c, &sys()).is_some());

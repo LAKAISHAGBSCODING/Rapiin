@@ -2,10 +2,15 @@
 
 use std::path::{Path, PathBuf};
 
+/// Any = thumbnail atau ikon, Icon = ikon saja, Only = hanya thumbnail asli
+#[derive(Clone, Copy, PartialEq)]
+pub enum Look { Any, Icon, Only }
+
 #[cfg(windows)]
 mod imp {
     use super::*;
     use std::os::windows::{ffi::OsStrExt, process::CommandExt};
+    use crate::why::Cause;
     use windows::core::{implement, Interface, HRESULT, PCWSTR};
     use windows::Win32::Foundation::{E_ABORT, HWND};
     use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives};
@@ -30,7 +35,7 @@ mod imp {
     /// Menolak penghapusan yang tidak lewat Recycle Bin (drive tanpa Recycle Bin,
     /// file terlalu besar, atau Recycle Bin dimatikan di pengaturan Windows).
     #[implement(IFileOperationProgressSink)]
-    struct OnlyRecycle;
+    struct OnlyRecycle(std::rc::Rc<std::cell::Cell<u32>>);
 
     type R = windows::core::Result<()>;
     type Item<'a> = Option<&'a IShellItem>;
@@ -47,7 +52,10 @@ mod imp {
         fn PreDeleteItem(&self, flags: u32, _: Item) -> R {
             if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 { Err(E_ABORT.into()) } else { Ok(()) }
         }
-        fn PostDeleteItem(&self, _: u32, _: Item, _: HRESULT, _: Item) -> R { Ok(()) }
+        fn PostDeleteItem(&self, _: u32, _: Item, hr: HRESULT, _: Item) -> R {
+            if hr.is_err() { self.0.set(hr.0 as u32); }
+            Ok(())
+        }
         fn PreNewItem(&self, _: u32, _: Item, _: &PCWSTR) -> R { Ok(()) }
         fn PostNewItem(&self, _: u32, _: Item, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Item) -> R { Ok(()) }
         fn UpdateProgress(&self, _: u32, _: u32) -> R { Ok(()) }
@@ -66,20 +74,71 @@ mod imp {
         }
     }
 
+    /// Dibuka aplikasi lain dengan cara yang menghalangi penghapusan. Berlaku juga untuk folder.
+    fn held(p: &Path) -> bool {
+        use std::os::windows::fs::OpenOptionsExt;
+        let r = std::fs::OpenOptions::new().access_mode(0x0001_0000).share_mode(7).custom_flags(0x0200_0000).open(p);
+        matches!(r, Err(e) if matches!(e.raw_os_error(), Some(32) | Some(33)))
+    }
+
+    /// Nama aplikasi yang sedang memakai file ini, menurut Windows.
+    fn holders(p: &Path) -> Vec<String> {
+        use windows::Win32::System::RestartManager::*;
+        let mut out: Vec<String> = vec![];
+        unsafe {
+            let (mut h, mut key) = (0u32, [0u16; 33]);
+            if RmStartSession(&mut h, 0, windows::core::PWSTR(key.as_mut_ptr())).is_err() { return out; }
+            let w = wide(p.as_os_str());
+            if RmRegisterResources(h, Some(&[PCWSTR(w.as_ptr())]), None, None).is_ok() {
+                let mut info = vec![RM_PROCESS_INFO::default(); 16];
+                let (mut need, mut n, mut why) = (0u32, 16u32, 0u32);
+                if RmGetList(h, &mut need, &mut n, Some(info.as_mut_ptr()), &mut why).is_ok() {
+                    for i in &info[..(n as usize).min(16)] {
+                        let s = String::from_utf16_lossy(&i.strAppName).split('\0').next().unwrap_or("").to_string();
+                        if !s.is_empty() && !out.contains(&s) { out.push(s); }
+                    }
+                }
+            }
+            let _ = RmEndSession(h);
+        }
+        out
+    }
+
+    /// Cari isi folder yang sedang dipakai. Program dan pustaka diperiksa lebih dulu karena paling sering terkunci.
+    pub fn in_use(p: &Path) -> Option<Cause> {
+        if held(p) { return Some(Cause::InUse(holders(p))); }
+        if !p.is_dir() { return None; }
+        let (first, rest): (Vec<_>, Vec<_>) = walkdir::WalkDir::new(p).into_iter().flatten().map(|e| e.into_path())
+            .partition(|p| p.extension().is_some_and(|x| ["exe", "dll", "node", "pyd", "lock", "log"].iter().any(|k| x.eq_ignore_ascii_case(k))));
+        first.iter().chain(rest.iter().take(8000)).find(|p| held(p)).map(|p| Cause::InUse(holders(p)))
+    }
+
+    fn explain(p: &Path, code: u32) -> Cause {
+        if let Some(c) = in_use(p) { return c; }
+        let n = crate::why::longest(p);
+        if n >= crate::why::MAX_PATH { return Cause::LongPath(n); }
+        Cause::from_code(code).unwrap_or(Cause::Unknown(code))
+    }
+
     pub fn recycle(p: &Path) -> Result<(), String> {
+        recycle_why(p).map_err(|c| format!("{} {}", c.text(), c.hint()))
+    }
+
+    pub fn recycle_why(p: &Path) -> Result<(), Cause> {
         let s = p.to_string_lossy();
         let b = s.as_bytes();
         if b.len() < 3 || b[1] != b':' {
-            return Err("Folder jaringan tidak punya Recycle Bin".into());
+            return Err(Cause::NoBin);
         }
         let root = wide(std::ffi::OsStr::new(&s[..3]));
         // 3 = DRIVE_FIXED
         if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } != 3 {
-            return Err("Flashdisk/drive jaringan tidak punya Recycle Bin".into());
+            return Err(Cause::NoBin);
         }
         if busy(p) {
-            return Err("Sedang dibuka aplikasi lain".into());
+            return Err(Cause::InUse(holders(p)));
         }
+        let code = std::rc::Rc::new(std::cell::Cell::new(0u32));
         let run = || -> windows::core::Result<bool> {
             unsafe {
                 let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
@@ -89,29 +148,29 @@ mod imp {
                 )?;
                 let w = wide(p.as_os_str());
                 let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None)?;
-                let sink: IFileOperationProgressSink = OnlyRecycle.into();
+                let sink: IFileOperationProgressSink = OnlyRecycle(code.clone()).into();
                 op.DeleteItem(&item, &sink)?;
                 op.PerformOperations()?;
                 Ok(op.GetAnyOperationsAborted()?.as_bool())
             }
         };
-        match run() {
-            Ok(false) if !p.exists() => Ok(()),
-            Ok(_) => Err("Tidak bisa masuk Recycle Bin, jadi file dibiarkan".into()),
-            Err(e) if p.exists() => Err(format!("Ditolak Windows ({:#010x}), file dibiarkan", e.code().0)),
-            Err(_) => Ok(()),
+        let r = run();
+        if !p.exists() {
+            return Ok(());
         }
+        let c = if code.get() != 0 { code.get() } else { r.err().map_or(0, |e| e.code().0 as u32) };
+        Err(explain(p, c))
     }
 
     /// Thumbnail dari Windows sendiri (foto, video, PDF, ikon aplikasi). RGBA premultiplied.
-    pub fn thumbnail(p: &Path, icon_only: bool) -> Option<(usize, usize, Vec<u8>)> {
+    pub fn thumbnail(p: &Path, look: Look, px: u32) -> Option<(usize, usize, Vec<u8>)> {
         use windows::Win32::Foundation::SIZE;
         use windows::Win32::Graphics::Gdi::*;
         unsafe {
             let w = wide(p.as_os_str());
             let f: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
-            let flags = if icon_only { SIIGBF_ICONONLY } else { SIIGBF_RESIZETOFIT };
-            let bmp = f.GetImage(SIZE { cx: 256, cy: 256 }, flags).ok()?;
+            let flags = match look { Look::Icon => SIIGBF_ICONONLY, Look::Only => SIIGBF_THUMBNAILONLY, Look::Any => SIIGBF_RESIZETOFIT };
+            let bmp = f.GetImage(SIZE { cx: px as i32, cy: px as i32 }, flags).ok()?;
             let mut b = BITMAP::default();
             let got = GetObjectW(bmp, std::mem::size_of::<BITMAP>() as i32, Some(&mut b as *mut _ as *mut _));
             let (x, y) = (b.bmWidth, b.bmHeight.abs());
@@ -153,6 +212,138 @@ mod imp {
     }
     pub fn open_recycle_bin() {
         let _ = std::process::Command::new("explorer.exe").arg("shell:RecycleBinFolder").spawn();
+    }
+
+    /// Durasi video dalam milidetik
+    pub fn media_ms(p: &Path) -> Option<u64> {
+        use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+        const DURATION: PROPERTYKEY = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x64440490_4C8B_11D1_8B70_080036B11A03), pid: 3 };
+        unsafe {
+            let w = wide(p.as_os_str());
+            let i: IShellItem2 = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
+            i.GetUInt64(&DURATION).ok().map(|t| t / 10_000)
+        }
+    }
+
+    pub fn run(exe: &str, args: &str) -> bool {
+        let (e, a) = (wide(exe.as_ref()), wide(args.as_ref()));
+        unsafe {
+            ShellExecuteW(HWND::default(), windows::core::w!("open"), PCWSTR(e.as_ptr()), PCWSTR(a.as_ptr()), None, SW_SHOWNORMAL).0 as usize > 32
+        }
+    }
+
+    use windows::Win32::System::Registry::*;
+
+    fn reg_str(k: HKEY, name: &str) -> String {
+        let n = wide(name.as_ref());
+        let mut buf = vec![0u16; 2048];
+        let mut len = (buf.len() * 2) as u32;
+        let r = unsafe { RegGetValueW(k, None, PCWSTR(n.as_ptr()), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len)) };
+        if r.is_err() { return String::new(); }
+        String::from_utf16_lossy(&buf[..(len as usize / 2).min(buf.len())]).trim_end_matches('\0').trim().to_string()
+    }
+    fn reg_u32(k: HKEY, name: &str) -> u32 {
+        let n = wide(name.as_ref());
+        let (mut v, mut len) = (0u32, 4u32);
+        let r = unsafe { RegGetValueW(k, None, PCWSTR(n.as_ptr()), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut _), Some(&mut len)) };
+        if r.is_ok() { v } else { 0 }
+    }
+    struct Key(HKEY);
+    impl Drop for Key {
+        fn drop(&mut self) { unsafe { let _ = RegCloseKey(self.0); } }
+    }
+    fn open_key(root: HKEY, path: &str, extra: REG_SAM_FLAGS) -> Option<Key> {
+        let w = wide(path.as_ref());
+        let mut k = HKEY::default();
+        unsafe { RegOpenKeyExW(root, PCWSTR(w.as_ptr()), 0, KEY_READ | extra, &mut k) }.is_ok().then_some(Key(k))
+    }
+    fn subkeys(k: &Key) -> Vec<String> {
+        let mut v = vec![];
+        for i in 0.. {
+            let mut b = [0u16; 256];
+            let mut n = 256u32;
+            if unsafe { RegEnumKeyExW(k.0, i, windows::core::PWSTR(b.as_mut_ptr()), &mut n, None, windows::core::PWSTR::null(), None, None) }.is_err() { break; }
+            v.push(String::from_utf16_lossy(&b[..n as usize]));
+        }
+        v
+    }
+
+    pub fn apps() -> Vec<crate::apps::AppInfo> {
+        const U: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+        let mut v: Vec<crate::apps::AppInfo> = vec![];
+        for (root, view) in [(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY), (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY), (HKEY_CURRENT_USER, REG_SAM_FLAGS(0))] {
+            let Some(k) = open_key(root, U, view) else { continue };
+            for s in subkeys(&k) {
+                let Some(a) = open_key(k.0, &s, view) else { continue };
+                let name = reg_str(a.0, "DisplayName");
+                let uninstall = reg_str(a.0, "UninstallString");
+                if name.is_empty() || uninstall.is_empty() || reg_u32(a.0, "SystemComponent") == 1 || !reg_str(a.0, "ParentKeyName").is_empty() { continue; }
+                if v.iter().any(|x| x.name == name && x.uninstall == uninstall) { continue; }
+                let mut folder = reg_str(a.0, "InstallLocation").trim_matches('"').trim_end_matches('\\').to_string();
+                if folder.is_empty() {
+                    let icon = reg_str(a.0, "DisplayIcon");
+                    let icon = icon.trim_matches('"');
+                    if icon.to_lowercase().contains(".exe") && !icon.to_lowercase().contains("\\installer\\") {
+                        folder = icon.rfind('\\').map(|i| icon[..i].to_string()).unwrap_or_default();
+                    }
+                }
+                v.push(crate::apps::AppInfo { name, publisher: reg_str(a.0, "Publisher"), size: reg_u32(a.0, "EstimatedSize") as u64 * 1024, folder, uninstall, last: None });
+            }
+        }
+        let used = used_programs();
+        crate::apps::attach_last_used(&mut v, &used);
+        v
+    }
+
+    /// Program yang pernah dibuka dan waktunya, dari catatan UserAssist milik akun ini.
+    fn used_programs() -> Vec<(String, std::time::SystemTime)> {
+        let mut out = vec![];
+        let p = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\UserAssist\\{CEBFF5CD-ACE2-4F4F-9178-9926F41749EA}\\Count";
+        let Some(k) = open_key(HKEY_CURRENT_USER, p, REG_SAM_FLAGS(0)) else { return out };
+        let env = |n: &str| std::env::var(n).unwrap_or_default();
+        let known = [
+            ("{6D809377-6AF0-444B-8957-A3773F02200E}", env("ProgramW6432")),
+            ("{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}", env("ProgramFiles(x86)")),
+            ("{F38BF404-1D43-42F2-9305-67DE0B28FC23}", env("SystemRoot")),
+        ];
+        for i in 0.. {
+            let mut n = [0u16; 1024];
+            let (mut nl, mut d, mut dl) = (1024u32, [0u8; 256], 256u32);
+            let r = unsafe { RegEnumValueW(k.0, i, windows::core::PWSTR(n.as_mut_ptr()), &mut nl, None, None, Some(d.as_mut_ptr()), Some(&mut dl)) };
+            if r == windows::Win32::Foundation::ERROR_MORE_DATA { continue; }
+            if r.is_err() { break; }
+            if dl < 68 { continue; }
+            let mut path = crate::apps::rot13(&String::from_utf16_lossy(&n[..nl as usize]));
+            for (g, to) in &known {
+                if let Some(rest) = path.strip_prefix(g) { path = format!("{to}{rest}"); break; }
+            }
+            if let Some(t) = crate::apps::filetime(u64::from_le_bytes(d[60..68].try_into().unwrap())) { out.push((path, t)); }
+        }
+        out
+    }
+
+    const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    pub fn at_startup() -> bool {
+        open_key(HKEY_CURRENT_USER, RUN, REG_SAM_FLAGS(0)).is_some_and(|k| !reg_str(k.0, "Rapiin").is_empty())
+    }
+    /// Menyalakan atau mematikan pengecekan ruang disk saat Windows menyala.
+    pub fn set_startup(on: bool) -> bool {
+        let Some(t) = target() else { return false };
+        let (k, n) = (wide(RUN.as_ref()), windows::core::w!("Rapiin"));
+        unsafe {
+            if on {
+                let v = wide(format!("\"{}\" --cek", t.display()).as_ref());
+                RegSetKeyValueW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), n, REG_SZ.0, Some(v.as_ptr() as *const _), (v.len() * 2) as u32).is_ok()
+            } else {
+                RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), n).is_ok()
+            }
+        }
+    }
+    /// Kotak pesan bawaan; true kalau dijawab Ya.
+    pub fn ask(text: &str) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let w = wide(text.as_ref());
+        unsafe { MessageBoxW(HWND::default(), PCWSTR(w.as_ptr()), windows::core::w!("Rapiin"), MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND) == IDYES }
     }
 
     /// Semua drive tetap: C:\, D:\, dan seterusnya. Flashdisk dan drive jaringan tidak ikut.
@@ -209,6 +400,37 @@ mod imp {
         unsafe {
             ShellExecuteW(HWND::default(), windows::core::w!("open"), windows::core::w!("taskmgr.exe"), None, None, SW_SHOWNORMAL);
         }
+    }
+
+    /// Sudut membulat untuk jendela tanpa bar bawaan (Windows 11; diabaikan di versi lama).
+    pub fn round_corners(cc: &eframe::CreationContext) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows::Win32::Graphics::Dwm::*;
+        let Ok(h) = cc.window_handle() else { return };
+        if let RawWindowHandle::Win32(w) = h.as_raw() {
+            let pref = DWMWCP_ROUND;
+            unsafe {
+                let _ = DwmSetWindowAttribute(HWND(w.hwnd.get() as *mut _), DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &pref as *const _ as *const _, std::mem::size_of_val(&pref) as u32);
+            }
+        }
+    }
+
+    /// (jumlah, ukuran) isi Recycle Bin di semua drive
+    pub fn bin_size() -> Option<(u64, u64)> {
+        let mut q = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+        unsafe { SHQueryRecycleBinW(None, &mut q).ok()? };
+        Some((q.i64NumItems as u64, q.i64Size as u64))
+    }
+    /// Beri tahu Windows supaya ikon Recycle Bin dan Explorer ikut diperbarui.
+    pub fn bin_changed() {
+        unsafe {
+            SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_IDLIST, None, None);
+        }
+    }
+    /// Windows sendiri yang menampilkan konfirmasinya.
+    pub fn empty_bin() {
+        unsafe { let _ = SHEmptyRecycleBinW(HWND::default(), None, 0); }
     }
 
     /// (sisa, kapasitas) sebuah drive
@@ -276,6 +498,7 @@ mod imp {
     }
     /// Hapus pintasan lalu tunjukkan programnya, karena .exe yang sedang jalan tidak bisa menghapus dirinya.
     pub fn uninstall() {
+        set_startup(false);
         for l in links() {
             let _ = std::fs::remove_file(l);
         }
@@ -293,11 +516,17 @@ mod imp {
         pub fn new() -> Self { Com }
     }
     /// Pengujian: dipindah ke $RAPIIN_TRASH.
+    pub fn recycle_why(p: &Path) -> Result<(), crate::why::Cause> {
+        let n = crate::why::longest(p);
+        if n >= crate::why::MAX_PATH { return Err(crate::why::Cause::LongPath(n)); }
+        recycle(p).map_err(|_| crate::why::Cause::Unknown(0))
+    }
+    pub fn in_use(_: &Path) -> Option<crate::why::Cause> { None }
     pub fn recycle(p: &Path) -> Result<(), String> {
         let t = PathBuf::from(std::env::var("RAPIIN_TRASH").map_err(|_| "Tidak didukung di sistem ini")?);
         std::fs::rename(p, t.join(p.file_name().unwrap())).map_err(|e| e.to_string())
     }
-    pub fn thumbnail(_: &Path, _: bool) -> Option<(usize, usize, Vec<u8>)> { None }
+    pub fn thumbnail(_: &Path, _: Look, _: u32) -> Option<(usize, usize, Vec<u8>)> { None }
     pub fn open(p: &Path) { println!("OPEN {}", p.display()); }
     pub fn reveal(_: &Path) {}
     pub fn open_recycle_bin() {}
@@ -308,6 +537,23 @@ mod imp {
     pub fn installed_here() -> bool { std::env::var("RAPIIN_INSTALLED").is_ok() }
     pub fn older_installed() -> bool { false }
     pub fn task_manager() {}
+    pub fn media_ms(_: &Path) -> Option<u64> { None }
+    pub fn run(exe: &str, args: &str) -> bool { println!("RUN {exe} {args}"); true }
+    pub fn at_startup() -> bool { false }
+    pub fn set_startup(_: bool) -> bool { false }
+    pub fn ask(_: &str) -> bool { false }
+    pub fn apps() -> Vec<crate::apps::AppInfo> {
+        let now = std::time::SystemTime::now();
+        [("Android Studio", "Google LLC", 4_200, Some(3)), ("Cisco Packet Tracer 8.2.2", "Cisco Systems, Inc.", 780, Some(210)), ("Adobe Premiere Pro", "Adobe Inc.", 6_900, Some(64)),
+         ("Aplikasi Printer Lama", "Contoh", 320, None), ("Figma", "Figma, Inc.", 410, Some(1))].map(|(n, p, mb, d)| crate::apps::AppInfo {
+            name: n.into(), publisher: p.into(), size: mb << 20, folder: String::new(), uninstall: format!("\"C:\\x\\{n}\\un.exe\" /S"),
+            last: d.map(|d| now - std::time::Duration::from_secs(d * 86400)),
+        }).into()
+    }
+    pub fn bin_size() -> Option<(u64, u64)> { Some((42, 1_800_000_000)) }
+    pub fn empty_bin() {}
+    pub fn bin_changed() {}
+    pub fn round_corners(_: &eframe::CreationContext) {}
     pub fn cpu_name() -> String { "Prosesor".into() }
     pub fn cpu_times() -> (u64, u64) {
         let s = std::fs::read_to_string("/proc/stat").unwrap_or_default();

@@ -1,33 +1,43 @@
 //! Pemindaian folder dan pencarian duplikat. Hanya membaca, tidak pernah mengubah file.
 
 use crate::rules::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::Metadata;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 #[derive(Clone, Debug)]
 pub struct Entry {
-    pub path: PathBuf,
-    pub n: String,
-    pub name: String,
+    /// Folder dipakai bersama oleh semua file di dalamnya, supaya hemat memori.
+    pub folder: Arc<Path>,
+    pub name: Box<str>,
     pub size: u64,
     pub mtime: Option<SystemTime>,
+    pub lock: Option<Lock>,
+    /// Boleh dihapus, tapi pengguna perlu tahu ini.
+    pub warn: Option<Arc<str>>,
+    pub cat: Arc<str>,
     pub system_attr: bool,
     /// Isi file hanya ada di awan (OneDrive), belum diunduh.
     pub cloud: bool,
     pub in_project: bool,
     pub in_app: bool,
-    pub lock: Option<Lock>,
-    pub cat: String,
     pub sel: bool,
 }
 
 impl Entry {
+    pub fn path(&self) -> PathBuf {
+        self.folder.join(&*self.name)
+    }
+    /// Alamat ternormalisasi
+    pub fn n(&self) -> String {
+        norm_path(&self.path())
+    }
     pub fn dir(&self) -> String {
-        self.path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+        self.folder.to_string_lossy().into_owned()
     }
 }
 
@@ -87,12 +97,11 @@ pub fn folder_kind(dir: &Path, sys: &SysPaths, cache: &mut HashMap<PathBuf, Kind
 }
 
 pub fn classify(e: &mut Entry, cfg: &Config, sys: &SysPaths) {
-    e.lock = check(
-        &Facts { path: &e.n, system_attr: e.system_attr, in_project: e.in_project, in_app: e.in_app, age_days: age_days(e.mtime) },
-        cfg,
-        sys,
-    );
-    e.cat = category_of(&e.n, cfg);
+    let n = e.n();
+    let f = Facts { path: &n, system_attr: e.system_attr, in_project: e.in_project, in_app: e.in_app, age_days: age_days(e.mtime) };
+    e.lock = check(&f, cfg, sys);
+    e.warn = if e.lock.is_some() { None } else { caution(&f, cfg).map(|c| intern(&c.1)) };
+    e.cat = intern(&category_of(&n, cfg));
 }
 
 fn skip_dir(p: &Path, sys: &SysPaths) -> bool {
@@ -108,11 +117,16 @@ pub fn scan(
     mut progress: impl FnMut(usize, u64),
 ) -> (Vec<Entry>, ScanStats) {
     let mut out: Vec<Entry> = vec![];
-    let mut seen = HashSet::new();
     let mut st = ScanStats::default();
     let mut cache = HashMap::new();
     let mut total = 0u64;
-    for root in folders {
+    // Folder yang sudah termasuk di folder lain tidak dipindai dua kali.
+    let roots: Vec<(usize, String)> = folders.iter().map(|f| norm(f)).enumerate().collect();
+    let mut last: Option<Arc<Path>> = None;
+    for (i, root) in folders.iter().enumerate() {
+        if roots.iter().any(|(k, r)| *k != i && inside(&roots[i].1, r) && (*r != roots[i].1 || *k < i)) {
+            continue;
+        }
         let root = PathBuf::from(root);
         if skip_dir(&root, sys) {
             st.skipped_dirs += 1;
@@ -142,24 +156,31 @@ pub fn scan(
                 continue;
             };
             let path = d.path().to_path_buf();
-            let n = norm_path(&path);
-            if !seen.insert(n.clone()) {
+            let Some(name) = d.file_name().to_str() else {
+                st.errors += 1;
                 continue;
-            }
+            };
             let (system_attr, cloud) = attrs(&m);
-            if system_attr && matches!(ext_of(&n), "ini" | "db") {
+            if system_attr && matches!(ext_of(&name.to_lowercase()), "ini" | "db") {
                 continue; // desktop.ini, thumbs.db
             }
-            let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            let parent = path.parent().unwrap_or(Path::new(""));
+            let dir = match &last {
+                Some(l) if **l == *parent => l.clone(),
+                _ => Arc::from(parent),
+            };
+            last = Some(dir.clone());
             let (in_project, in_app) = folder_kind(&dir, sys, &mut cache);
             let mut e = Entry {
-                name: d.file_name().to_string_lossy().into_owned(),
+                name: name.into(),
+                folder: dir,
                 in_project, in_app,
                 size: m.len(),
                 mtime: m.modified().ok(),
-                path, n, system_attr, cloud,
+                system_attr, cloud,
                 lock: None,
-                cat: String::new(),
+                warn: None,
+                cat: intern(""),
                 sel: false,
             };
             classify(&mut e, cfg, sys);
@@ -170,6 +191,7 @@ pub fn scan(
             }
         }
     }
+    out.shrink_to_fit();
     (out, st)
 }
 
@@ -239,6 +261,7 @@ pub fn duplicates(
 
 #[derive(Clone, Debug)]
 pub struct Job {
+    pub warn: Option<Arc<str>>,
     pub path: PathBuf,
     pub size: u64,
     pub mtime: Option<SystemTime>,
@@ -298,27 +321,27 @@ mod tests {
         ] {
             fs::write(d.join(p), c).unwrap();
         }
-        let (cfg, no) = (Config::default(), AtomicBool::new(false));
+        let (cfg, no) = (Config { lock_projects: true, ..Config::default() }, AtomicBool::new(false));
         let roots = [d.to_string_lossy().into_owned(), d.join("web").to_string_lossy().into_owned()];
         let (v, st) = scan(&roots, &cfg, &sys(), &no, |_, _| {});
         assert_eq!(v.len(), 7, "{v:#?}"); // folder tumpang tindih tidak dihitung dua kali
         assert!(st.skipped_dirs >= 2);
-        let get = |s: &str| v.iter().find(|e| e.name == s).unwrap();
+        let get = |s: &str| v.iter().find(|e| &*e.name == s).unwrap();
         assert!(get("x.js").lock.is_some());
         assert!(get("a.txt").lock.is_none());
 
-        let items: Vec<_> = v.iter().map(|e| (e.path.clone(), e.n.clone(), e.size)).collect();
+        let items: Vec<_> = v.iter().map(|e| (e.path(), e.n(), e.size)).collect();
         let g = duplicates(&items, &no, |_, _| {});
         assert_eq!(g.len(), 1);
         assert_eq!(g[0].len(), 2);
 
-        let job = |e: &Entry| Job { path: e.path.clone(), size: e.size, mtime: e.mtime };
+        let job = |e: &Entry| Job { warn: None, path: e.path(), size: e.size, mtime: e.mtime };
         assert!(verify(&job(get("a.txt")), &cfg, &sys()).is_ok());
         assert!(verify(&job(get("x.js")), &cfg, &sys()).is_err());
         let j = job(get("a.txt"));
         // aturan yang ditambah setelah pindai tetap berlaku
         let mut c2 = cfg.clone();
-        c2.in_use_files.insert(get("a.txt").n.clone());
+        c2.in_use_files.insert(get("a.txt").n());
         assert!(verify(&j, &c2, &sys()).is_err());
         fs::write(d.join("a.txt"), "isi baru").unwrap();
         assert!(verify(&j, &cfg, &sys()).is_err());
@@ -337,7 +360,7 @@ mod tests {
         let m = fs::metadata(&p).unwrap();
         let real = fs::canonicalize(d.join("sistem")).unwrap();
         let s = SysPaths { roots: vec![norm_path(&real)], home: "zz".into() };
-        assert!(verify(&Job { path: p, size: m.len(), mtime: m.modified().ok() }, &Config::default(), &s).is_err());
+        assert!(verify(&Job { warn: None, path: p, size: m.len(), mtime: m.modified().ok() }, &Config::default(), &s).is_err());
         fs::remove_dir_all(&d).unwrap();
     }
 }
