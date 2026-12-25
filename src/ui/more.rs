@@ -6,10 +6,36 @@ use crate::player::{self, Player};
 use crate::why::Cause;
 use crate::{apps, index, mover, projects, similar};
 
-const TEXT: &[&str] = &[
-    "txt", "md", "log", "json", "csv", "yml", "yaml", "xml", "html", "css", "js", "ts", "py", "rs", "php", "java", "kt",
-    "dart", "c", "cpp", "h", "cs", "go", "sql", "sh", "ini", "toml", "srt",
-];
+use super::viewer::{self, Viewer, TEXT};
+
+/// Pemberitahuan kecil yang melayang di bawah dan hilang sendiri.
+pub struct Toast {
+    text: String,
+    /// Yang baru dihapus, untuk diurungkan
+    undo: Vec<Entry>,
+    /// Folder hasilnya, untuk dibuka
+    go: Option<PathBuf>,
+    left: f32,
+}
+
+impl Toast {
+    pub fn new(text: String, undo: Vec<Entry>) -> Option<Self> {
+        Some(Toast { left: if undo.is_empty() { 4.0 } else { 8.0 }, text, undo, go: None })
+    }
+    pub fn with(mut self, go: Option<PathBuf>) -> Self {
+        if go.is_some() { self.left = 8.0; }
+        self.go = go;
+        self
+    }
+}
+
+/// Kemajuan dari tulisan seperti "Menyalin... 3 dari 12".
+fn share(t: &str) -> Option<f32> {
+    let (a, b) = t.rsplit_once(" dari ")?;
+    let n = |s: &str| s.replace('.', "").parse::<f32>().ok();
+    let (a, b) = (n(a.rsplit(' ').next()?)?, n(b.trim())?);
+    (b > 0.0).then(|| (a / b).clamp(0.0, 1.0))
+}
 
 /// Foto, video, dan lagu dibuka di dalam Rapiin.
 pub fn shows(n: &str) -> bool {
@@ -80,25 +106,40 @@ pub struct More {
     pub rev: u64,
     pub scan_rev: u64,
     pub sum: Option<Summary>,
-    picker: Option<Picker>,
+    pub picker: Option<Picker>,
     last_dir: Option<PathBuf>,
-    player: Option<Player>,
+    pub player: Option<Player>,
     /// Video berikutnya langsung diputar, bukan cuma dilihat gambarnya
     auto: bool,
     /// Layar penuh: diminta, dan yang sudah dikirim ke Windows
-    screen: bool,
+    pub screen: bool,
+    /// File yang dibuka di pratinjau setelah yang ini dihapus
+    after: Option<PathBuf>,
+    pub clean: Option<clean::Clean>,
+    pub viewer: Option<Viewer>,
+    pub unpack: Option<(PathBuf, Option<std::collections::HashSet<usize>>)>,
+    pub rename: Option<ops::Rename>,
+    pub run: Option<PathBuf>,
+    pub side: side::Side,
+    /// Diminta dari menu klik kanan: pindah (2) atau salin (3)
+    pub take: Option<u8>,
+    pub toast: Option<Toast>,
+    /// Yang sedang berjalan adalah pindai; tandanya di tombol kiri
+    pub scanning: bool,
+    /// Kapan penghapusan dimulai; yang cepat tidak perlu tanda apa pun
+    pub since: Option<std::time::Instant>,
     screen_on: bool,
     /// Terakhir mouse atau tombol dipakai; setelah itu tombolnya menghilang
     awake: f64,
-    volume: f32,
-    mute: bool,
+    pub volume: f32,
+    pub mute: bool,
     /// file di bawah kursor pada gambar terakhir, dan yang terakhir diklik
     pub hover: Option<usize>,
     /// Kapan pilihan pertama dibuat; bar bawah menunggu sebentar supaya klik kedua tidak kena bar.
     pub picked: Option<f64>,
     pub last: Option<usize>,
-    preview: Option<PathBuf>,
-    big: Thumbs,
+    pub preview: Option<PathBuf>,
+    pub big: Thumbs,
     text: (PathBuf, String),
     dest: Option<Dest>,
     pub similar: Option<Vec<Vec<String>>>,
@@ -121,7 +162,7 @@ pub struct More {
 impl More {
     pub fn new(ctx: &egui::Context) -> Self {
         More {
-            rev: 0, scan_rev: 0, sum: None, picker: None, last_dir: None, player: None, auto: false, screen: false, screen_on: false, awake: 0.0, volume: 0.8, mute: false,
+            rev: 0, scan_rev: 0, sum: None, picker: None, last_dir: None, player: None, auto: false, screen: false, after: None, clean: None, viewer: None, unpack: None, rename: None, run: None, side: side::Side::new(), take: None, toast: None, scanning: false, since: None, screen_on: false, awake: 0.0, volume: 0.8, mute: false,
             hover: None, picked: None, last: None, preview: None, big: Thumbs::large(ctx), text: Default::default(), dest: None, similar: None,
             sim: false, report_moved: false, heavy: None, heavy_rx: None, heavy_ask: false, heavy_fail: false, apps: None, apps_rx: None, apps_sort: 0,
             apps_q: String::new(), app_ask: None, index_rx: None, hide_low: false, startup: platform::at_startup(),
@@ -131,7 +172,7 @@ impl More {
         self.preview_open() || self.dest.is_some() || self.heavy_ask || self.app_ask.is_some()
     }
     pub fn preview_open(&self) -> bool {
-        self.preview.is_some() || self.picker.is_some()
+        self.preview.is_some() || self.picker.is_some() || self.viewer.is_some() || self.rename.is_some() || self.run.is_some()
     }
 }
 
@@ -161,7 +202,7 @@ pub fn modal(id: &str, ctx: &egui::Context, w: f32, add: impl FnOnce(&mut Ui)) -
 
 impl Player {
     /// Gambar videonya. false kalau belum ada gambar, jadi thumbnail yang tampil.
-    fn paint(&mut self, ui: &Ui, r: egui::Rect, still: Option<egui::Vec2>) -> bool {
+    pub fn paint(&mut self, ui: &Ui, r: egui::Rect, still: Option<egui::Vec2>) -> bool {
         let turn = self.look(ui.ctx(), |s| s.turn);
         let Some(t) = &self.tex else { return false };
         let s = t.size_vec2();
@@ -210,7 +251,7 @@ fn notice(ui: &Ui, more: &mut More, stage: egui::Rect, hovered: bool) -> (f64, f
 }
 
 /// Tombol putar, garis waktu, dan suara. true kalau tombol putarnya ditekan.
-fn controls(ui: &mut Ui, more: &mut More, stage: egui::Rect, hovered: bool) -> bool {
+pub fn controls(ui: &mut Ui, more: &mut More, stage: egui::Rect, hovered: bool) -> bool {
     let (pos, dur, on, bad) = notice(ui, more, stage, hovered);
     let mut hit = false;
     ui.horizontal(|ui| {
@@ -236,7 +277,7 @@ fn sound(ui: &mut Ui, more: &mut More) {
 }
 
 /// Bisa dibuka layar penuh: foto dan video.
-fn fills(ext: &str) -> bool {
+pub fn fills(ext: &str) -> bool {
     player::PHOTO.contains(&ext) || player::VIDEO.contains(&ext)
 }
 
@@ -347,11 +388,15 @@ impl App {
     pub fn preview_keys(&mut self, ctx: &egui::Context) {
         let hover = self.more.hover.take();
         if let Some(h) = hover { self.more.last = Some(h); }
-        let blocked = ctx.wants_keyboard_input() || self.confirm.is_some() || self.report.is_some() || self.more.dest.is_some() || self.more.picker.is_some();
+        let blocked = ctx.wants_keyboard_input() || self.confirm.is_some() || self.report.is_some() || self.more.dest.is_some() || self.more.picker.is_some() || self.more.viewer.is_some() || self.more.rename.is_some() || self.more.run.is_some();
         if blocked || !matches!(self.tab, Tab::Files | Tab::Dups) { return; }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
             if self.more.preview.as_ref().is_some_and(|p| player::plays(ext_of(&norm_path(p)))) { return self.toggle_play(ctx); }
             self.more.auto = false;
+            // Dokumen dan arsip langsung dibuka isinya.
+            if let (None, Some(e)) = (&self.more.preview, self.more.last.and_then(|i| self.files.get(i))) {
+                if !e.cloud && viewer::reads(&e.n()) { let (p, s) = (e.path(), e.size); return self.open_viewer(ctx, p, s); }
+            }
             self.more.preview = match (&self.more.preview, self.more.last.and_then(|i| self.files.get(i))) {
                 (None, Some(e)) => Some(e.path()),
                 _ => None,
@@ -371,8 +416,15 @@ impl App {
     }
 
     /// Buka di dalam Rapiin. false kalau jenisnya memang butuh aplikasi lain, misalnya dokumen.
-    pub fn open_here(&mut self, p: &std::path::Path) -> bool {
-        if !shows(&norm_path(p)) { return false; }
+    pub fn open_here(&mut self, ctx: &egui::Context, p: &std::path::Path) -> bool {
+        let n = norm_path(p);
+        if viewer::reads(&n) {
+            let Some((size, false)) = self.files.iter().find(|e| p.file_name().is_some_and(|n| *n == *e.name) && p.parent() == Some(&*e.folder)).map(|e| (e.size, e.cloud)) else { return false };
+            self.more.preview = None;
+            self.open_viewer(ctx, p.into(), size);
+            return true;
+        }
+        if !shows(&n) { return false; }
         let Some(i) = self.files.iter().position(|e| !e.cloud && p.file_name().is_some_and(|n| *n == *e.name) && p.parent() == Some(&*e.folder)) else { return false };
         self.more.auto = true;
         self.open_preview(i);
@@ -382,7 +434,7 @@ impl App {
     /// Samakan jendela dengan mode layar penuh. true kalau layar penuh sedang dipakai.
     pub fn screen_mode(&mut self, ctx: &egui::Context) -> bool {
         let m = &mut self.more;
-        m.screen &= m.preview.as_ref().is_some_and(|p| fills(ext_of(&norm_path(p))));
+        m.screen &= m.clean.is_some() || m.preview.as_ref().is_some_and(|p| fills(ext_of(&norm_path(p))));
         if m.screen != m.screen_on {
             m.screen_on = m.screen;
             m.awake = ctx.input(|i| i.time);
@@ -513,6 +565,9 @@ impl App {
         }
         if self.more.screen_on { return self.screen_view(ctx, i, media, &order, pos); }
         let e = &self.files[i];
+        let asking = self.confirm.is_some();
+        let media_ok = clean::fits(&self.files[i]);
+        let mut clean = false;
         let (mut step, mut close, mut open, mut toggle_sel, mut del, mut acts) = (0i32, false, false, false, false, vec![]);
         let more = &mut self.more;
         let color = self.cfg.categories.iter().find(|c| c.name == *e.cat).map_or(Color32::from_rgb(142, 142, 147), |c| Color32::from_rgb(c.color[0], c.color[1], c.color[2]));
@@ -555,11 +610,12 @@ impl App {
             ui.horizontal(|ui| {
                 if ui.add_enabled(pos > 0, Button::new(ic::CARET_LEFT)).on_hover_text("Sebelumnya (panah kiri)").clicked() { step = -1; }
                 if ui.add_enabled(pos + 1 < order.len(), Button::new(ic::CARET_RIGHT)).on_hover_text("Berikutnya (panah kanan)").clicked() { step = 1; }
-                if ui.button(if runs_code(&e.n()) { "Lihat di Explorer" } else if shows(&e.n()) { "Buka di aplikasi lain" } else { "Buka file" }).clicked() { open = true; }
+                if ui.button(if ops::starts(&e.n()) { "Jalankan..." } else if shows(&e.n()) { "Buka di aplikasi lain" } else { "Buka file" }).clicked() { open = true; }
                 if fills(&ext) && ui.button(ic::ARROWS_OUT).on_hover_text("Layar penuh (F, atau klik dua kali)").clicked() { more.screen = true; }
                 if more.player.as_ref().is_some_and(|p| p.tex.is_some()) && ui.button(ic::ARROW_CLOCKWISE).on_hover_text("Putar gambar 90 derajat").clicked() {
                     if let Some(p) = &mut more.player { p.spin += 90; }
                 }
+                if media_ok && ui.button(format!("{} Bersihkan", ic::BROOM)).on_hover_text("Lihat satu per satu foto dan video di folder ini, hapus atau simpan dengan satu tombol").clicked() { clean = true; }
                 if ui.button(if e.sel { "Batal pilih" } else { "Pilih" }).on_hover_text("Tombol P").clicked() { toggle_sel = true; }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(primary("Tutup", solid())).clicked() { close = true; }
@@ -567,6 +623,7 @@ impl App {
                 });
             });
             ui.input(|k| {
+                if asking { return; }
                 if k.key_pressed(egui::Key::ArrowLeft) && pos > 0 { step = -1; }
                 if k.key_pressed(egui::Key::ArrowRight) && pos + 1 < order.len() { step = 1; }
                 if k.key_pressed(egui::Key::P) { toggle_sel = true; }
@@ -574,15 +631,141 @@ impl App {
             });
         });
         more.big.end();
+        // Selagi konfirmasi terbuka di atasnya, pratinjau diam di tempat.
+        if asking { return; }
+        if clean {
+            let ids: Vec<usize> = order.iter().copied().filter(|&k| self.files[k].folder == e.folder).collect();
+            return self.clean_start(ctx, &ids, Some(i));
+        }
         if open {
             if let Some(p) = &self.more.player { p.play(false); }
-            acts.push(Act::External(path.clone()));
+            acts.push(if ops::starts(&e.n()) || viewer::reads(&e.n()) { Act::Open(path.clone()) } else { Act::External(path.clone()) });
         }
-        if del { self.confirm = Some(vec![Job { warn: e.warn.clone(), path: path.clone(), size: e.size, mtime: e.mtime }]); }
+        if del {
+            self.confirm = Some(vec![Job { warn: e.warn.clone(), path: path.clone(), size: e.size, mtime: e.mtime }]);
+            if let Some(p) = &self.more.player { p.play(false); }
+            // Setelah dihapus lanjut ke foto atau video di sebelahnya, kalau ada.
+            let kin = |k: &usize| self.files.get(order[*k]).filter(|x| !x.cloud && fills(ext_of(&x.n()))).map(|x| x.path());
+            self.more.after = if !fills(&ext) { None } else { (pos + 1..order.len()).take(400).find_map(|k| kin(&k)).or_else(|| (0..pos).rev().take(400).find_map(|k| kin(&k))) };
+            return;
+        }
         if toggle_sel { self.files[i].sel ^= true; }
         if step != 0 { self.open_preview(order[(pos as i32 + step) as usize]); }
-        if close || (hide && !self.more.screen) || del { (self.more.preview, self.more.player, self.more.auto) = (None, None, false); }
-        for a in acts { self.apply(a); }
+        if close || (hide && !self.more.screen) { (self.more.preview, self.more.player, self.more.auto) = (None, None, false); }
+        for a in acts { self.apply(ctx, a); }
+    }
+
+    // ---------- hapus ----------
+
+    /// Sudah disetujui: tutup videonya supaya filenya lepas, lalu lanjut ke file sebelahnya.
+    pub fn leave_preview(&mut self, jobs: &[Job]) {
+        if self.more.preview.as_ref().is_some_and(|p| jobs.iter().any(|j| j.path == *p)) {
+            (self.more.player, self.more.auto) = (None, false);
+            self.more.preview = self.more.after.take();
+        }
+    }
+
+    /// Selesai menghapus atau memindah. Kalau semuanya beres cukup pemberitahuan kecil; jendela hanya untuk yang gagal.
+    pub fn finish(&mut self, r: Vec<(PathBuf, u64, Result<(), String>)>, undo: Vec<Entry>) {
+        let ok = r.iter().filter(|x| x.2.is_ok()).count();
+        if ok < r.len() { self.report = Some(r); return; }
+        let what = if r.len() == 1 { r[0].0.file_name().unwrap_or_default().to_string_lossy().chars().take(40).collect() } else { format!("{} file", num(ok)) };
+        self.more.toast = Toast::new(format!("{what} {}", if self.more.report_moved { "sudah dipindahkan" } else { "masuk Recycle Bin" }), undo);
+    }
+
+    fn undo(&mut self, ctx: &egui::Context, list: Vec<Entry>) {
+        self.busy = "Mengembalikan...".into();
+        self.deleting = true;
+        self.more.since = Some(std::time::Instant::now());
+        self.spawn(ctx, move |send, _| {
+            let mut drives = crate::platform::drives();
+            for e in &list {
+                if let Some(d) = e.folder.ancestors().last() { if !drives.iter().any(|x| x == d) { drives.push(d.into()); } }
+            }
+            // Yang paling baru dihapus ada di depan, jadi itu yang diambil kalau alamatnya sama.
+            let mut bin: HashMap<String, crate::trash::Item> = HashMap::new();
+            for i in crate::trash::list(&drives) { if !i.is_dir { bin.entry(norm_path(&i.orig)).or_insert(i); } }
+            let out = list.into_iter().map(|e| {
+                let r = match bin.get(&e.n()) { Some(i) => crate::trash::restore(i).map_err(|e| Cause::from_io(&e).text()), None => Err("Sudah tidak ada di Recycle Bin.".into()) };
+                (e, r)
+            }).collect();
+            crate::platform::bin_changed();
+            send(Msg::Undone(out));
+        });
+    }
+
+    pub fn undone(&mut self, r: Vec<(Entry, Result<PathBuf, String>)>) {
+        let (mut ok, mut why, mut lines) = (0, None, vec![]);
+        for (mut e, r) in r {
+            match r {
+                Ok(p) => {
+                    lines.push(format!("Dikembalikan  {}  {}", human(e.size), p.display()));
+                    if let Some(n) = p.file_name().and_then(|n| n.to_str()) { e.name = n.into(); }
+                    e.sel = false;
+                    self.files.push(e);
+                    ok += 1;
+                }
+                Err(t) => why = Some(t),
+            }
+        }
+        self.log_lines(lines);
+        self.read_disks();
+        self.trash = None;
+        self.deleting = false;
+        self.save_index();
+        let what = if ok > 0 { format!("{} file dikembalikan ke tempat asalnya", num(ok)) } else { "Belum bisa dikembalikan".into() };
+        self.more.toast = Toast::new(match why { Some(w) => format!("{what}. {w}"), None => what }, vec![]);
+    }
+
+    /// Digambar melayang, jadi daftar di belakangnya tidak bergeser.
+    pub fn toast(&mut self, ctx: &egui::Context, lift: f32) {
+        let busy = self.deleting || (self.rx.is_some() && !self.more.scanning);
+        let slow = busy && self.more.since.is_none_or(|t| t.elapsed().as_millis() > 500);
+        if busy && !slow { ctx.request_repaint_after(std::time::Duration::from_millis(120)); }
+        if self.more.toast.is_none() && !slow { return; }
+        let (mut undo, mut close, mut go) = (false, false, false);
+        let free = self.rx.is_none();
+        let r = egui::Area::new("pemberitahuan".into()).order(egui::Order::Tooltip).anchor(egui::Align2::CENTER_BOTTOM, [118.0, -18.0 - lift]).show(ctx, |ui| {
+            let sh = egui::Shadow { offset: [0, 4], blur: 18, spread: 0, color: Color32::from_black_alpha(60) };
+            egui::Frame::new().fill(duo([44, 44, 48], [62, 62, 68])).corner_radius(14).shadow(sh).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| ui.horizontal(|ui| {
+                if slow {
+                    match share(&self.busy) {
+                        Some(f) => {
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(110.0, 6.0), egui::Sense::hover());
+                            ui.painter().rect_filled(r, 3.0, Color32::from_white_alpha(50));
+                            ui.painter().rect_filled(r.with_max_x(r.left() + r.width() * f), 3.0, Color32::WHITE);
+                            ui.add_space(4.0);
+                        }
+                        None => { ui.add(egui::Spinner::new().size(16.0).color(Color32::WHITE)); }
+                    }
+                    ui.label(RichText::new(&self.busy).color(Color32::WHITE));
+                    if ui.add(Button::new(bold("Hentikan").color(Color32::from_rgb(120, 180, 255))).frame(false)).clicked() { self.cancel.store(true, Ordering::Relaxed); }
+                } else if let Some(t) = &self.more.toast {
+                    ui.label(RichText::new(&t.text).color(Color32::WHITE));
+                    if !t.undo.is_empty() {
+                        ui.add_space(6.0);
+                        undo = ui.add_enabled(free, Button::new(bold("Urungkan").color(Color32::from_rgb(120, 180, 255))).frame(false)).clicked();
+                    }
+                    if t.go.is_some() {
+                        ui.add_space(6.0);
+                        go = ui.add(Button::new(bold("Buka foldernya").color(Color32::from_rgb(120, 180, 255))).frame(false)).clicked();
+                    }
+                    close = ui.add(Button::new(RichText::new(ic::X).size(12.0).color(Color32::from_white_alpha(160))).frame(false)).clicked();
+                }
+            }));
+        });
+        if slow { return; }
+        let Some(t) = &mut self.more.toast else { return };
+        if !r.response.contains_pointer() { t.left -= ctx.input(|i| i.unstable_dt).min(0.25); }
+        if undo {
+            let list = std::mem::take(&mut t.undo);
+            self.more.toast = None;
+            self.undo(ctx, list);
+        } else if go {
+            let d = t.go.take();
+            self.more.toast = None;
+            if let Some(d) = d { self.go_folder(ctx, vec![d]); }
+        } else if close || t.left <= 0.0 { self.more.toast = None; ctx.request_repaint(); } else { ctx.request_repaint_after(std::time::Duration::from_millis(200)); }
     }
 
     // ---------- pindah ----------
@@ -601,6 +784,9 @@ impl App {
         match what {
             0 => self.add_folder(p),
             1 => { self.cfg.in_use_folders.insert(norm_path(&p)); self.changed(); }
+            3 => self.start_copy(ctx, p),
+            4 => if let Some((z, only)) = self.more.unpack.take() { self.unpack(ctx, z, only, Some(p)); },
+            5 => if !self.cfg.pins.iter().any(|x| norm(x) == norm_path(&p)) { self.pin(&p); },
             _ => self.set_dest(p),
         }
     }
@@ -646,14 +832,17 @@ impl App {
         if !go { return; }
         self.busy = "Memindahkan...".into();
         self.deleting = true;
+        self.more.since = Some(std::time::Instant::now());
+        self.more.toast = None;
         let (cfg, sys) = (self.cfg.clone(), self.sys.clone());
         self.spawn(ctx, move |send, cancel| {
             let all = jobs.len();
             let mut out = vec![];
+            let mut seen = HashMap::new();
             for (i, j) in jobs.into_iter().enumerate() {
                 send(Msg::Progress(format!("Memindahkan... {} dari {all}", i + 1)));
                 let r = if cancel.load(Ordering::Relaxed) { Err("Dibatalkan".into()) }
-                    else { verify(&j, &cfg, &sys).and_then(|_| mover::move_file(&j.path, &d)) };
+                    else { verify_with(&j, &cfg, &sys, &mut seen).and_then(|_| { player::wait_free(&j.path); mover::move_file(&j.path, &d) }) };
                 out.push((j.path, j.size, r));
             }
             send(Msg::Moved(out));
@@ -685,7 +874,7 @@ impl App {
         self.log_lines(lines);
         self.read_disks();
         self.more.report_moved = true;
-        self.report = Some(r.into_iter().map(|x| (x.0, x.1, x.2.map(|_| ()))).collect());
+        self.finish(r.into_iter().map(|x| (x.0, x.1, x.2.map(|_| ()))).collect(), vec![]);
         self.deleting = false;
         self.save_index();
     }
@@ -980,6 +1169,9 @@ impl App {
 
     pub fn more_dialogs(&mut self, ctx: &egui::Context) {
         self.preview_modal(ctx);
+        self.viewer_modal(ctx);
+        self.ops_modals(ctx);
+        if let Some(w) = self.more.take.take() { self.ask_folder(ctx, w, if w == 3 { "Salin ke folder" } else { "Pindahkan ke folder" }); }
         self.picker_modal(ctx);
         self.move_modal(ctx);
         self.heavy_modal(ctx);

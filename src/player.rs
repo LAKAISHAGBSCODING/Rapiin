@@ -10,6 +10,17 @@ pub const VIDEO: &[&str] = &["mp4", "mkv", "mov", "avi", "webm", "m4v", "wmv", "
 pub const AUDIO: &[&str] = &["mp3", "wav", "m4a", "aac", "flac", "wma", "ogg", "opus"];
 pub const PHOTO: &[&str] = &["jpg", "jpeg", "png", "webp", "heic", "bmp", "gif", "tif", "tiff"];
 
+/// File yang masih dipegang pemutar.
+static HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Tunggu video yang baru ditutup benar-benar dilepas, supaya filenya bisa dihapus atau dipindah.
+pub fn wait_free(p: &Path) {
+    let t = std::time::Instant::now();
+    while HELD.lock().unwrap().iter().any(|x| x == p) && t.elapsed().as_secs() < 3 {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+}
+
 pub fn plays(ext: &str) -> bool {
     VIDEO.contains(&ext) || AUDIO.contains(&ext)
 }
@@ -56,8 +67,11 @@ impl Player {
         let (tx, rx) = channel();
         let st = Arc::new(Mutex::new(State { playing: true, ..Default::default() }));
         let (s, c, p, t) = (st.clone(), ctx.clone(), path.to_path_buf(), tx.clone());
+        HELD.lock().unwrap().push(p.clone());
         std::thread::spawn(move || {
-            if let Err(e) = imp::run(&p, volume as f64, &s, rx, t, &c) {
+            let r = imp::run(&p, volume as f64, &s, rx, t, &c);
+            { let mut h = HELD.lock().unwrap(); if let Some(k) = h.iter().position(|x| *x == p) { h.swap_remove(k); } }
+            if let Err(e) = r {
                 let mut g = s.lock().unwrap();
                 (g.err, g.playing) = (Some(e), false);
             }
@@ -293,7 +307,12 @@ mod imp {
             let mut seek = None;
             while let Some(c) = next {
                 match c {
-                    Cmd::Quit => return Ok(()),
+                    Cmd::Quit => {
+                        // Lepaskan filenya saat ini juga, supaya bisa langsung dihapus.
+                        let _ = e.Pause();
+                        if let Some(f) = &stream { let _ = f.Close(); }
+                        return Ok(());
+                    }
                     Cmd::Play => {
                         if let Some(t) = seek.take() { let _ = e.SetCurrentTime(t); }
                         let _ = e.Play();

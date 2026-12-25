@@ -45,7 +45,7 @@ fn read(d: &Path, sys: &SysPaths, strict: bool) -> Inside {
 }
 
 /// Nama folder yang diterima Windows.
-fn valid(n: &str) -> Result<(), &'static str> {
+pub fn valid(n: &str) -> Result<(), &'static str> {
     let up = n.split('.').next().unwrap_or("").trim().to_uppercase();
     let device = matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (up.len() == 4 && (up.starts_with("COM") || up.starts_with("LPT")) && up.ends_with(|c: char| c.is_ascii_digit()));
@@ -73,7 +73,7 @@ impl Picker {
     fn go(&mut self, ctx: &egui::Context, d: PathBuf) {
         let (tx, rx) = channel();
         (self.dir, self.list, self.rx, self.fresh, self.note) = (d.clone(), None, rx, None, None);
-        let (c, sys, strict) = (ctx.clone(), self.sys.clone(), self.what == 2);
+        let (c, sys, strict) = (ctx.clone(), self.sys.clone(), matches!(self.what, 2..=4));
         std::thread::spawn(move || { let _ = tx.send(read(&d, &sys, strict)); c.request_repaint(); });
     }
 
@@ -136,7 +136,7 @@ impl Picker {
             ui.horizontal(|ui| {
                 if ui.add_enabled(ok && self.fresh.is_none(), Button::new(format!("{} Folder baru", ic::FOLDER_PLUS))).clicked() { self.fresh = Some(String::new()); }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let t = if self.what == 2 { "Pindahkan ke sini" } else { "Pilih folder ini" };
+                    let t = match self.what { 2 => "Pindahkan ke sini", 3 => "Salin ke sini", 4 => "Ekstrak ke sini", 5 => "Sematkan folder ini", _ => "Pilih folder ini" };
                     if ui.add_enabled(ok, primary(t, solid())).clicked() { out = Picked::Done(self.dir.clone()); }
                     if ui.button("Batal").clicked() { out = Picked::Cancel; }
                 });

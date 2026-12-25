@@ -233,13 +233,6 @@ mod imp {
             ShellExecuteW(HWND::default(), windows::core::w!("open"), PCWSTR(w.as_ptr()), None, None, SW_SHOWNORMAL);
         });
     }
-    pub fn reveal(p: &Path) {
-        let a = format!("/select,\"{}\"", p.display());
-        super::aside(move || { let _ = std::process::Command::new("explorer.exe").raw_arg(a).spawn(); });
-    }
-    pub fn open_recycle_bin() {
-        let _ = std::process::Command::new("explorer.exe").arg("shell:RecycleBinFolder").spawn();
-    }
 
     /// Durasi video dalam milidetik
     pub fn media_ms(p: &Path) -> Option<u64> {
@@ -495,6 +488,7 @@ mod imp {
             "Desktop" => FOLDERID_Desktop,
             "Pictures" => FOLDERID_Pictures,
             "Videos" => FOLDERID_Videos,
+            "Music" => FOLDERID_Music,
             "Programs" => FOLDERID_Programs,
             "Local" => FOLDERID_LocalAppData,
             "Roaming" => FOLDERID_RoamingAppData,
@@ -603,7 +597,8 @@ mod imp {
             let _ = std::fs::remove_file(l);
         }
         if let Some(t) = target() {
-            reveal(&t);
+            let a = format!("/select,\"{}\"", t.display());
+            super::aside(move || { let _ = std::process::Command::new("explorer.exe").raw_arg(a).spawn(); });
         }
     }
 }
@@ -615,7 +610,7 @@ mod imp {
     impl Com {
         pub fn new() -> Self { Com }
     }
-    /// Pengujian: dipindah ke $RAPIIN_TRASH.
+    /// Pengujian: Recycle Bin tiruan di $RAPIIN_DRIVE.
     pub fn recycle_why(p: &Path) -> Result<(), crate::why::Cause> {
         let n = crate::why::longest(p);
         if n >= crate::why::MAX_PATH { return Err(crate::why::Cause::LongPath(n)); }
@@ -623,13 +618,18 @@ mod imp {
     }
     pub fn in_use(_: &Path) -> Option<crate::why::Cause> { None }
     pub fn recycle(p: &Path) -> Result<(), String> {
-        let t = PathBuf::from(std::env::var("RAPIIN_TRASH").map_err(|_| "Tidak didukung di sistem ini")?);
-        std::fs::rename(p, t.join(p.file_name().unwrap())).map_err(|e| e.to_string())
+        let t = PathBuf::from(std::env::var("RAPIIN_DRIVE").map_err(|_| "Tidak didukung di sistem ini")?).join("$Recycle.Bin/S-1");
+        std::fs::create_dir_all(&t).map_err(|e| e.to_string())?;
+        let k = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let w: Vec<u16> = p.to_string_lossy().encode_utf16().chain([0]).collect();
+        let size = std::fs::metadata(p).map_or(0, |m| m.len());
+        let mut b = [2u64, size, (k / 100) as u64 + 116_444_736_000_000_000].map(u64::to_le_bytes).concat();
+        b.extend((w.len() as u32).to_le_bytes());
+        b.extend(w.iter().flat_map(|c| c.to_le_bytes()));
+        std::fs::rename(p, t.join(format!("$R{k}"))).and_then(|_| std::fs::write(t.join(format!("$I{k}")), b)).map_err(|e| e.to_string())
     }
     pub fn thumbnail(_: &Path, _: Look, _: u32) -> Option<(usize, usize, Vec<u8>)> { None }
     pub fn open(p: &Path) { println!("OPEN {}", p.display()); }
-    pub fn reveal(_: &Path) {}
-    pub fn open_recycle_bin() {}
     pub fn known(which: &str) -> Option<PathBuf> {
         let h = PathBuf::from(std::env::var("HOME").ok()?);
         Some(if which == "Roaming" { h.join(".config") } else { h.join(which) })

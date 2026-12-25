@@ -45,6 +45,12 @@ pub fn move_file(from: &Path, dir: &Path) -> Result<PathBuf, String> {
     copy_then_remove(from, &to)
 }
 
+pub fn copy_file(from: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let to = free_name(dir, from.file_name().and_then(|n| n.to_str()).ok_or("Nama file tidak terbaca")?);
+    std::fs::copy(from, &to).map_err(|e| { let _ = std::fs::remove_file(&to); crate::why::Cause::from_io(&e).text() })?;
+    Ok(to)
+}
+
 fn copy_then_remove(from: &Path, to: &Path) -> Result<PathBuf, String> {
     let undo = |e: String| { let _ = std::fs::remove_file(to); e };
     std::fs::copy(from, to).map_err(|e| undo(format!("Gagal menyalin: {e}")))?;

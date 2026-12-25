@@ -16,7 +16,7 @@ fn label(t: &SavedTab) -> (&'static str, String) {
         let p = std::path::Path::new(p);
         return (ic::FOLDER, p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned()));
     }
-    if let Some(i) = t.tip { return (ic::SPARKLE, TIPS[i].0.into()); }
+    if let Some(i) = t.tip { return (if i == SHOTS { ic::CAMERA } else { ic::SPARKLE }, TIPS[i].0.into()); }
     if let Some(c) = &t.cat { return (ic::TAG, c.clone()); }
     (ic::FILES, "Semua file".into())
 }

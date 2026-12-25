@@ -98,7 +98,7 @@ impl Thumbs {
 
     /// Untuk pratinjau: sedikit gambar, tapi besar.
     pub fn large(ctx: &Context) -> Self {
-        Thumbs { px: 1920, keep: 3, ..Self::new(ctx) }
+        Thumbs { px: 1920, keep: 4, ..Self::new(ctx) }
     }
 
     pub fn loaded(&self, e: &crate::scan::Entry) -> bool {

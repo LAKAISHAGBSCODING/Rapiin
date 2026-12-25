@@ -118,6 +118,17 @@ fn skip_dir(p: &Path, sys: &SysPaths) -> bool {
     name == "node_modules" || (name.len() > 1 && name.starts_with('.')) || system_dir(&norm_path(p), sys).is_some()
 }
 
+/// Satu file, misalnya hasil salin.
+pub fn entry(p: &Path, cfg: &Config, sys: &SysPaths) -> Option<Entry> {
+    let m = std::fs::symlink_metadata(p).ok().filter(|m| m.is_file())?;
+    let dir = p.parent()?;
+    let (system_attr, cloud) = attrs(&m);
+    let (in_project, in_app) = folder_kind(dir, sys, &mut HashMap::new());
+    let mut e = Entry { name: p.file_name()?.to_str()?.into(), folder: dir.into(), in_project, in_app, size: m.len(), mtime: m.modified().ok(), system_attr, cloud, lock: None, warn: None, cat: intern(""), sel: false };
+    classify(&mut e, cfg, sys);
+    Some(e)
+}
+
 pub fn scan(
     folders: &[String],
     cfg: &Config,
@@ -278,6 +289,11 @@ pub struct Job {
 
 /// Pemeriksaan terakhir sebelum satu file dihapus. Err berisi alasan file dilewati.
 pub fn verify(j: &Job, cfg: &Config, sys: &SysPaths) -> Result<(), String> {
+    verify_with(j, cfg, sys, &mut HashMap::new())
+}
+
+/// `cache` dipakai bersama satu rombongan, supaya folder berisi ribuan file tidak dibaca ulang untuk tiap file.
+pub fn verify_with(j: &Job, cfg: &Config, sys: &SysPaths, cache: &mut HashMap<PathBuf, Kind>) -> Result<(), String> {
     let m = std::fs::symlink_metadata(&j.path).map_err(|_| "File sudah tidak ada".to_string())?;
     if !m.is_file() {
         return Err("Bukan file biasa".into());
@@ -286,10 +302,9 @@ pub fn verify(j: &Job, cfg: &Config, sys: &SysPaths) -> Result<(), String> {
         return Err("File berubah sejak dipindai, pindai ulang dulu".into());
     }
     let real = std::fs::canonicalize(&j.path).map_err(|_| "Alamat asli file tidak terbaca".to_string())?;
-    let mut cache = HashMap::new();
     for p in [&j.path, &real] {
         let n = norm_path(p);
-        let (in_project, in_app) = p.parent().map(|d| folder_kind(d, sys, &mut cache)).unwrap_or_default();
+        let (in_project, in_app) = p.parent().map(|d| folder_kind(d, sys, cache)).unwrap_or_default();
         let f = Facts {
             path: &n,
             system_attr: attrs(&m).0,

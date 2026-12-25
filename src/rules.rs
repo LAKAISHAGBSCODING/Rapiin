@@ -94,6 +94,14 @@ pub struct Config {
     pub by_folder: bool,
     /// Langsung ke folder tempat filenya, tanpa lewat folder utama
     pub flat: bool,
+    /// Folder yang disematkan di menu kiri
+    #[serde(default)]
+    pub pins: Vec<String>,
+    #[serde(default)]
+    pub pins_ready: bool,
+    /// Tombol Semua / Folder utama / Folder langsung di atas daftar
+    #[serde(default)]
+    pub mode_bar: bool,
     /// Tab yang terbuka, supaya kembali seperti semula saat Rapiin dibuka lagi
     #[serde(default)]
     pub tabs: Vec<SavedTab>,
@@ -147,6 +155,9 @@ impl Default for Config {
             by_folder: false,
             flat: false,
             theme: 0,
+            pins: vec![],
+            pins_ready: false,
+            mode_bar: false,
             tabs: vec![],
             tab_on: 0,
             low_pct: 10,
