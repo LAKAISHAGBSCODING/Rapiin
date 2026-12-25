@@ -80,11 +80,19 @@ impl App {
     pub fn clip(&mut self, v: Vec<PathBuf>, cut: bool) {
         if v.is_empty() { return; }
         let what = if v.len() == 1 { short(&v[0]) } else { format!("{} item", num(v.len())) };
+        self.more.phone.clip = (vec![], false);
         if platform::clip_set(&v, cut) { self.say(format!("{what} {}. Buka folder tujuan, lalu Ctrl+V", if cut { "siap dipindah" } else { "disalin" })); } else { self.say("Papan klip sedang dipakai aplikasi lain, coba lagi"); }
     }
 
     pub fn paste(&mut self, ctx: &egui::Context, dir: Option<PathBuf>) {
-        let Some((v, cut)) = platform::clip_get() else { return self.say("Belum ada file yang disalin"); };
+        let Some((v, cut)) = platform::clip_get() else {
+            // Yang disalin di tab HP.
+            let (v, cut) = self.more.phone.clip.clone();
+            if v.is_empty() { return self.say("Belum ada file yang disalin"); }
+            let Some(d) = dir else { return self.say("Buka folder tujuannya dulu, lalu Ctrl+V"); };
+            if cut { self.more.phone.clip = (vec![], false); }
+            return self.phone_take(v, d, cut);
+        };
         let Some(d) = dir else { return self.say("Buka folder tujuannya dulu, lalu Ctrl+V"); };
         self.shift(ctx, v.into_iter().map(|p| (p, d.clone())).collect(), cut);
         if cut { platform::clip_clear(); }
@@ -264,6 +272,17 @@ impl App {
         });
     }
 
+    /// Ctrl+V ditekan sekali. `up` = kabar dari egui; di Windows tombolnya dibaca langsung juga.
+    pub fn paste_hit(&mut self, ctx: &egui::Context, up: bool) -> bool {
+        let now = ctx.input(|i| i.time);
+        let held = ctx.input(|i| i.focused) && platform::paste_held();
+        let paste = (up || (held && !self.more.held)) && now - self.more.pasted > 0.6;
+        self.more.held = held;
+        // Selama masih ditahan, melepas tombolnya tidak dihitung tempel kedua.
+        if held || paste { self.more.pasted = now; }
+        paste
+    }
+
     /// Ctrl+C, X, V, A, dan Ctrl+Shift+N.
     pub fn clip_keys(&mut self, ctx: &egui::Context) {
         use egui::{Event, Key, Modifiers};
@@ -272,14 +291,9 @@ impl App {
             i.events.iter().any(|e| matches!(e, Event::Paste(_)) || matches!(e, Event::Key { key: Key::V, pressed: false, modifiers, .. } if modifiers.command)),
             i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::N), i.consume_key(Modifiers::COMMAND, Key::A),
         ));
-        let now = ctx.input(|i| i.time);
-        let held = ctx.input(|i| i.focused) && platform::paste_held();
-        let paste = (up || (held && !self.more.held)) && now - self.more.pasted > 0.6;
-        self.more.held = held;
-        // Selama masih ditahan, melepas tombolnya tidak dihitung tempel kedua.
-        if held && !paste { self.more.pasted = now; }
+        let paste = self.paste_hit(ctx, up);
         if copy || cut { let mut v = self.units(); if v.is_empty() { v.extend(self.more.last.and_then(|i| self.files.get(i)).map(|e| e.path())); } self.clip(v, cut); }
-        if paste { self.more.pasted = now; self.paste(ctx, self.here()); }
+        if paste { self.paste(ctx, self.here()); }
         if fresh { if let Some(d) = self.here() { self.apply(ctx, Act::NewFolder(d)); } }
         if all && self.more.twin.is_some() { self.twin_pick(); } else if all { for &i in &self.view { self.files[i].sel = true; } }
     }

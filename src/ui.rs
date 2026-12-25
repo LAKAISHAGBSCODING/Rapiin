@@ -2510,6 +2510,7 @@ impl eframe::App for App {
         }
         let now = (self.cfg.theme, ctx.system_theme());
         if now != self.theme { self.theme = now; apply_theme(ctx, now.0); }
+        self.tab_part();
         self.poll();
         self.poll_junk();
         self.poll_more();
@@ -2580,7 +2581,7 @@ impl eframe::App for App {
         egui::SidePanel::left("side").exact_width(256.0).resizable(false).show_separator_line(true)
             .frame(frame.fill(side()).inner_margin(egui::Margin::symmetric(12, 0)))
             .show(ctx, |ui| self.sidebar(ui, ctx));
-        egui::TopBottomPanel::top("tabs").show_separator_line(false).frame(frame.inner_margin(egui::Margin { left: 16, right: 16, top: if self.tab == Tab::Files && self.installed { 2 } else { 12 }, bottom: 0 })).show(ctx, |ui| {
+        egui::TopBottomPanel::top("tabs").show_separator_line(false).frame(frame.inner_margin(egui::Margin { left: 16, right: 16, top: if matches!(self.tab, Tab::Files | Tab::Phone) && self.installed { 2 } else { 12 }, bottom: 0 })).show(ctx, |ui| {
             let m = ui.max_rect();
             drag_area(ui, egui::Rect::from_min_max(egui::pos2(m.left(), m.top() - 14.0), egui::pos2(m.right(), m.top() + 40.0)), "seret");
             if !self.installed && !self.hide_install {
@@ -2608,7 +2609,7 @@ impl eframe::App for App {
                     if ui.button("Mengerti").clicked() { self.cfg_ok = true; }
                 });
             }
-            if self.tab != Tab::Files { ui.label(bold(title(self.tab)).size(28.0)); }
+            if !matches!(self.tab, Tab::Files | Tab::Phone) { ui.label(bold(title(self.tab)).size(28.0)); }
         });
         // Memeriksa ratusan ribu file di tiap gambar membuat guliran berat. Pilihan hanya berubah setelah klik, tombol, atau daftar baru.
         let now = ctx.input(|i| i.time);
@@ -2638,6 +2639,7 @@ impl eframe::App for App {
             }
             match self.tab {
                 Tab::Files => self.files_tab(ui),
+                Tab::Phone => self.phone_page(ui),
                 Tab::Health => self.health_tab(ui),
                 t => { card().show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
@@ -2649,7 +2651,6 @@ impl eframe::App for App {
                         Tab::Dups => self.dups_tab(ui, ctx),
                         Tab::Cats => self.cats_tab(ui),
                         Tab::Map => self.map_tab(ui),
-                        Tab::Phone => self.phone_tab(ui),
                         Tab::Rules => self.rules_tab(ui),
                         _ => self.history_tab(ui),
                     }
@@ -2660,7 +2661,7 @@ impl eframe::App for App {
         self.drag_tick(ctx);
         self.more_dialogs(ctx);
         self.dialogs(ctx);
-        self.toast(ctx, if show { 56.0 } else { 0.0 });
+        self.toast(ctx, if show || (self.tab == Tab::Phone && self.more.phone.choosing()) { 56.0 } else { 0.0 });
         resize_edges(ctx);
     }
 }

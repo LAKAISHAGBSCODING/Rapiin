@@ -608,6 +608,8 @@ impl App {
     }
 
     pub fn preview_modal(&mut self, ctx: &egui::Context) {
+        // Video dari HP memakai pemutar yang sama.
+        if self.more.phone.watching() { return; }
         let Some(path) = self.more.preview.clone() else { (self.more.player, self.more.auto) = (None, false); return };
         let same = |i: &usize| self.files.get(*i).is_some_and(|e| path.file_name().is_some_and(|n| *n == *e.name) && path.parent() == Some(&*e.folder));
         let order: Vec<usize> = if self.tab == Tab::Dups {
@@ -863,7 +865,7 @@ impl App {
             1 => { self.cfg.in_use_folders.insert(norm_path(&p)); self.changed(); }
             4 => if let Some((z, only)) = self.more.unpack.take() { self.unpack(ctx, z, only, Some(p)); },
             5 => if !self.cfg.pins.iter().any(|x| norm(x) == norm_path(&p)) { self.pin(&p); },
-            6 => self.phone_take(p),
+            6 => { let (v, away) = std::mem::take(&mut self.more.phone.bag); self.phone_take(v, p, away) },
             _ => { let v = std::mem::take(&mut self.more.bag); self.shift(ctx, v.into_iter().map(|f| (f, p.clone())).collect(), what == 2); }
         }
     }

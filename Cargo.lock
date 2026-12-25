@@ -2536,7 +2536,7 @@ checksum = "29c02dfcabcb2d496f41c9cdf9d5a33e115455225c68012e1a98f589e04dbffd"
 
 [[package]]
 name = "rapiin"
-version = "3.2.0"
+version = "3.3.0"
 dependencies = [
  "blake3",
  "chrono",

@@ -27,7 +27,7 @@ Aplikasi Windows untuk merapikan isi laptop: pindai, kategorikan, dan hapus file
 - Peta ruang, dan Rapikan Downloads dengan rencana yang bisa dilihat dulu
 - Pencarian sampai ke isi dokumen, dan label warna
 - Layar penuh dengan F11
-- HP dan flashdisk muncul sendiri saat dicolok; isi HP bisa dilihat, disalin atau dipindah ke laptop, diganti namanya, dan dihapus
+- HP dan flashdisk muncul sendiri saat dicolok. HP dibuka sebagai tab dan langsung menampilkan galeri foto, video, dan dokumennya; bisa diputar, disalin, dipindah, diganti nama, dan dihapus. Ctrl+C dan Ctrl+V jalan antara tab HP dan tab laptop
 - Daftar aplikasi terpasang, kapan terakhir dibuka, dan tombol copot
 - Pengingat kalau ruang disk hampir penuh
 - Riwayat penghapusan

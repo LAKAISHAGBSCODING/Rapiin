@@ -53,6 +53,8 @@ fn labels() -> Vec<(String, [u8; 3])> {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SavedTab {
+    /// Tab ini milik HP dengan nama ini
+    pub phone: Option<String>,
     pub inside: Vec<String>,
     pub cat: Option<String>,
     /// Pencarian, saran, dan status hanya diingat selama Rapiin terbuka.

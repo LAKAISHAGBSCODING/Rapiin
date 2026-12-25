@@ -173,9 +173,11 @@ impl App {
                     if !usb.is_empty() || !self.more.phone.list.is_empty() { self.side_title(ui, ctx, "Terhubung", false); }
                     for x in self.more.phone.list.clone() {
                         let on = self.tab == Tab::Phone && self.more.phone.on(&x.name);
-                        let (r, resp) = row(ui, on, false);
-                        icon(ui, r, 20.0, fi::DEVICE_MOBILE, Color32::from_rgb(52, 199, 89), on);
-                        more::put(ui, ui.painter(), &*x.name, 14.5, if on { Color32::WHITE } else { ink() }, egui::pos2(r.left() + 48.0, r.center().y - 9.0), r.width() - 60.0);
+                        let room = self.more.phone.room(&x.name);
+                        let (r, resp) = row(ui, on, room.is_some());
+                        icon(ui, egui::Rect::from_min_size(r.min, egui::vec2(r.width(), 34.0)), 20.0, fi::DEVICE_MOBILE, Color32::from_rgb(52, 199, 89), on);
+                        more::put(ui, ui.painter(), &*x.name, 14.5, if on { Color32::WHITE } else { ink() }, egui::pos2(r.left() + 48.0, r.top() + 8.0), r.width() - 60.0);
+                        if let Some((free, all)) = room { space_bar(ui, r, r.left() + 48.0, free, all, on); }
                         if resp.on_hover_text("Buka isi HP").clicked() { self.phone_open(x); }
                     }
                     for d in usb { self.branch(ui, ctx, &[d], None, &mut o); }
@@ -271,11 +273,7 @@ impl App {
         let info = if near && deep == 0 && pinned { 26.0 } else if size > 0 { tail(ui, r, human(size), on) } else { 4.0 };
         more::put(ui, ui.painter(), label(p), 14.5, if on { Color32::WHITE } else { ink() }, egui::pos2(left, y - 9.0), r.right() - left - info - 12.0);
         if let Some((_, free, total)) = &disk {
-            let used = 1.0 - *free as f32 / (*total).max(1) as f32;
-            let b = egui::Rect::from_min_max(egui::pos2(left, y + 13.0), egui::pos2(r.right() - 12.0, y + 17.0));
-            ui.painter().rect_filled(b, 2.0, if on { Color32::from_white_alpha(70) } else { duo([218, 218, 225], [66, 66, 71]) });
-            ui.painter().rect_filled(egui::Rect::from_min_size(b.min, egui::vec2(b.width() * used, 4.0)), 2.0, if on { Color32::WHITE } else if used > 0.9 { danger() } else { accent() });
-            ui.painter().text(b.left_bottom() + egui::vec2(0.0, 3.0), egui::Align2::LEFT_TOP, format!("sisa {} dari {}", human(*free), human(*total)), egui::FontId::proportional(11.5), if on { Color32::from_white_alpha(210) } else { muted() });
+            space_bar(ui, r, left, *free, *total, on);
         }
         let mut off = false;
         if near && pinned {
@@ -422,4 +420,14 @@ fn tile(ui: &mut Ui, g: &str, t: &str, c: Color32, on: bool) -> bool {
     seni::tile(ui, b, g, c);
     ui.painter().text(egui::pos2(r.center().x, r.bottom() - 14.0), egui::Align2::CENTER_CENTER, t, egui::FontId::proportional(12.5), ink());
     resp.clicked()
+}
+
+/// Garis pemakaian ruang dan sisanya, di bawah nama drive atau HP.
+fn space_bar(ui: &Ui, r: egui::Rect, left: f32, free: u64, total: u64, on: bool) {
+    let y = r.top() + 17.0;
+    let used = (1.0 - free as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+    let b = egui::Rect::from_min_max(egui::pos2(left, y + 13.0), egui::pos2(r.right() - 12.0, y + 17.0));
+    ui.painter().rect_filled(b, 2.0, if on { Color32::from_white_alpha(70) } else { duo([218, 218, 225], [66, 66, 71]) });
+    ui.painter().rect_filled(egui::Rect::from_min_size(b.min, egui::vec2(b.width() * used, 4.0)), 2.0, if on { Color32::WHITE } else if used > 0.9 { danger() } else { accent() });
+    ui.painter().text(b.left_bottom() + egui::vec2(0.0, 3.0), egui::Align2::LEFT_TOP, format!("sisa {} dari {}", human(free), human(total)), egui::FontId::proportional(11.5), if on { Color32::from_white_alpha(210) } else { muted() });
 }

@@ -582,7 +582,7 @@ mod imp {
         CoTaskMemFree(Some(p as *const _));
         Some(std::sync::Arc::new(v))
     }
-    unsafe fn thing(i: &IShellItem) -> Option<crate::hp::Thing> {
+    unsafe fn thing(i: &IShellItem, home: &crate::hp::Key) -> Option<crate::hp::Thing> {
         use windows::Win32::System::SystemServices::{SFGAO_FOLDER, SFGAO_STREAM};
         use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
         const STORE: windows::core::GUID = windows::core::GUID::from_u128(0xB725F130_47EF_101A_A5F1_02608C9EEBAC);
@@ -597,7 +597,7 @@ mod imp {
         let name = full.or_else(|| said(i, SIGDN_NORMALDISPLAY))?;
         let size = if dir { 0 } else { two.as_ref().and_then(|t| t.GetUInt64(&SIZE).ok()).unwrap_or(0) };
         let mtime = two.as_ref().and_then(|t| t.GetFileTime(&DATE).ok()).and_then(|t| crate::apps::filetime((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64));
-        Some(crate::hp::Thing { key: key_of(i)?, name, dir, size, mtime })
+        Some(crate::hp::Thing { key: key_of(i)?, home: home.clone(), name, dir, size, mtime })
     }
     unsafe fn inside_of(i: &IShellItem) -> windows::core::Result<Vec<IShellItem>> {
         let mut v = vec![];
@@ -638,17 +638,17 @@ mod imp {
             // Uji tanpa HP: satu folder biasa dianggap sebagai HP.
             if let Some(d) = std::env::var_os("RAPIIN_HP") {
                 let w = wide(&d);
-                return SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(w.as_ptr()), None).ok().and_then(|i| thing(&i)).map(|mut t| { t.name = "HP Uji".into(); t }).into_iter().collect();
+                return SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(w.as_ptr()), None).ok().and_then(|i| thing(&i, &Default::default())).map(|mut t| { t.name = "HP Uji".into(); t }).into_iter().collect();
             }
             let Ok(pc) = SHCreateItemFromParsingName::<_, _, IShellItem>(windows::core::w!("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"), None) else { return vec![] };
-            inside_of(&pc).unwrap_or_default().iter().filter(|i| said(i, SIGDN_DESKTOPABSOLUTEPARSING).is_some_and(|p| crate::hp::portable(&p))).filter_map(|i| thing(i)).collect()
+            inside_of(&pc).unwrap_or_default().iter().filter(|i| said(i, SIGDN_DESKTOPABSOLUTEPARSING).is_some_and(|p| crate::hp::portable(&p))).filter_map(|i| thing(i, &Default::default())).collect()
         }
     }
 
     pub fn phone_list(k: &crate::hp::Key) -> Result<Vec<crate::hp::Thing>, String> {
         unsafe {
             let v = item_of(k).and_then(|i| inside_of(&i)).map_err(|_| "Pastikan kabelnya terpasang dan HP tidak terkunci, lalu klik tombol baca ulang di kanan atas.".to_string())?;
-            Ok(v.iter().filter_map(|i| thing(i)).collect())
+            Ok(v.iter().filter_map(|i| thing(i, k)).collect())
         }
     }
 
@@ -672,6 +672,24 @@ mod imp {
             }
         };
         match run() { Ok(true) => Ok(()), Ok(false) => Err("Terhenti di tengah jalan, cek sambungan HP".into()), Err(e) => Err(format!("HP menolak (kode 0x{:08X})", e.code().0 as u32)) }
+    }
+
+    pub fn phone_put(p: &Path, k: &crate::hp::Key) -> Result<(), String> {
+        let w = wide(p.as_os_str());
+        phone_do(|op| unsafe {
+            let x: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None)?;
+            op.CopyItem(&x, &item_of(k)?, None, None)
+        })
+    }
+    /// Sisa dan jumlah ruang seluruh penyimpanan HP.
+    pub fn phone_space(k: &crate::hp::Key) -> Option<(u64, u64)> {
+        use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+        const VOLUME: windows::core::GUID = windows::core::GUID::from_u128(0x9B174B35_40FF_11D2_A27E_00C04FC30871);
+        unsafe {
+            let v = inside_of(&item_of(k).ok()?).ok()?;
+            let t = v.iter().filter_map(|i| { let i: IShellItem2 = i.cast().ok()?; Some((i.GetUInt64(&PROPERTYKEY { fmtid: VOLUME, pid: 2 }).ok()?, i.GetUInt64(&PROPERTYKEY { fmtid: VOLUME, pid: 3 }).ok()?)) }).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+            (t.1 > 0).then_some(t)
+        }
     }
 
     /// Permanen: HP tidak punya Recycle Bin.
@@ -987,13 +1005,15 @@ mod imp {
     // HP tiruan: folder $RAPIIN_HP, hilang kalau foldernya hilang.
     fn fake(p: &Path) -> Option<crate::hp::Thing> {
         let m = std::fs::metadata(p).ok()?;
-        Some(crate::hp::Thing { key: std::sync::Arc::new(p.to_string_lossy().as_bytes().to_vec()), name: p.file_name()?.to_string_lossy().into_owned(), dir: m.is_dir(), size: if m.is_dir() { 0 } else { m.len() }, mtime: m.modified().ok() })
+        Some(crate::hp::Thing { key: std::sync::Arc::new(p.to_string_lossy().as_bytes().to_vec()), home: std::sync::Arc::new(p.parent()?.to_string_lossy().as_bytes().to_vec()), name: p.file_name()?.to_string_lossy().into_owned(), dir: m.is_dir(), size: if m.is_dir() { 0 } else { m.len() }, mtime: m.modified().ok() })
     }
     pub fn phone_mark() -> Vec<u16> { phones().iter().map(|_| 1).collect() }
     pub fn phones() -> Vec<crate::hp::Thing> { std::env::var_os("RAPIIN_HP").and_then(|p| fake(Path::new(&p))).into_iter().collect() }
     fn real(k: &crate::hp::Key) -> PathBuf { PathBuf::from(String::from_utf8_lossy(k).into_owned()) }
     pub fn phone_list(k: &crate::hp::Key) -> Result<Vec<crate::hp::Thing>, String> { Ok(std::fs::read_dir(real(k)).map_err(|e| e.to_string())?.flatten().filter_map(|e| fake(&e.path())).collect()) }
     pub fn phone_copy(x: &crate::hp::Thing, to: &Path) -> Result<(), String> { crate::shift::copy_any(&real(&x.key), to, &std::sync::atomic::AtomicBool::new(false)).map(|_| ()) }
+    pub fn phone_put(p: &Path, k: &crate::hp::Key) -> Result<(), String> { crate::shift::copy_any(p, &real(k), &std::sync::atomic::AtomicBool::new(false)).map(|_| ()) }
+    pub fn phone_space(_: &crate::hp::Key) -> Option<(u64, u64)> { Some((113 << 30, 478 << 30)) }
     pub fn phone_drop(x: &crate::hp::Thing) -> Result<(), String> { let p = real(&x.key); if x.dir { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) }.map_err(|e| e.to_string()) }
     pub fn phone_name(x: &crate::hp::Thing, n: &str) -> Result<(), String> { let p = real(&x.key); std::fs::rename(&p, p.with_file_name(n)).map_err(|e| e.to_string()) }
     pub fn phone_make(k: &crate::hp::Key, n: &str) -> Result<(), String> { std::fs::create_dir(real(k).join(n)).map_err(|e| e.to_string()) }
