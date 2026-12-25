@@ -73,7 +73,7 @@ impl Picker {
     fn go(&mut self, ctx: &egui::Context, d: PathBuf) {
         let (tx, rx) = channel();
         (self.dir, self.list, self.rx, self.fresh, self.note) = (d.clone(), None, rx, None, None);
-        let (c, sys, strict) = (ctx.clone(), self.sys.clone(), matches!(self.what, 2..=4));
+        let (c, sys, strict) = (ctx.clone(), self.sys.clone(), matches!(self.what, 2..=4 | 6));
         std::thread::spawn(move || { let _ = tx.send(read(&d, &sys, strict)); c.request_repaint(); });
     }
 
@@ -136,7 +136,7 @@ impl Picker {
             ui.horizontal(|ui| {
                 if ui.add_enabled(ok && self.fresh.is_none(), Button::new(format!("{} Folder baru", ic::FOLDER_PLUS))).clicked() { self.fresh = Some(String::new()); }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let t = match self.what { 2 => "Pindahkan ke sini", 3 => "Salin ke sini", 4 => "Ekstrak ke sini", 5 => "Sematkan folder ini", _ => "Pilih folder ini" };
+                    let t = match self.what { 2 => "Pindahkan ke sini", 3 => "Salin ke sini", 6 => "Taruh di sini", 4 => "Ekstrak ke sini", 5 => "Sematkan folder ini", _ => "Pilih folder ini" };
                     if ui.add_enabled(ok, primary(t, solid())).clicked() { out = Picked::Done(self.dir.clone()); }
                     if ui.button("Batal").clicked() { out = Picked::Cancel; }
                 });

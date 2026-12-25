@@ -77,7 +77,7 @@ impl App {
         }
         let d = &self.more.deep;
         if !self.cfg.deep || d.key.is_empty() { return; }
-        let t = if d.rx.is_some() || !d.asked { if d.now.1 > 0 { format!("Membaca dokumen {} dari {}", num(d.now.0), num(d.now.1)) } else { String::new() } } else { format!("{} dokumen memuat kata itu", num(d.hits.len())) };
+        let t = if d.rx.is_some() || !d.asked { if d.now.1 > 0 { format!("Membaca dokumen {} dari {}", num(d.now.0), num(d.now.1)) } else { String::new() } } else { String::new() };
         ui.label(RichText::new(t).size(13.0).color(muted()));
     }
 }

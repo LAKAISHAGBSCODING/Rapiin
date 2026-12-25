@@ -257,11 +257,21 @@ mod imp {
 
     /// Thumbnail dari Windows sendiri (foto, video, PDF, ikon aplikasi). RGBA premultiplied.
     pub fn thumbnail(p: &Path, look: Look, px: u32) -> Option<(usize, usize, Vec<u8>)> {
-        use windows::Win32::Foundation::SIZE;
-        use windows::Win32::Graphics::Gdi::*;
         unsafe {
             let w = wide(p.as_os_str());
             let f: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
+            picture_of(&f, look, px)
+        }
+    }
+
+    pub fn phone_thumb(k: &crate::hp::Key, px: u32) -> Option<(usize, usize, Vec<u8>)> {
+        unsafe { picture_of(&item_of(k).ok()?.cast().ok()?, Look::Only, px) }
+    }
+
+    unsafe fn picture_of(f: &IShellItemImageFactory, look: Look, px: u32) -> Option<(usize, usize, Vec<u8>)> {
+        use windows::Win32::Foundation::SIZE;
+        use windows::Win32::Graphics::Gdi::*;
+        {
             let flags = match look { Look::Icon => SIIGBF_ICONONLY, Look::Only => SIIGBF_THUMBNAILONLY, Look::Any => SIIGBF_RESIZETOFIT };
             let bmp = f.GetImage(SIZE { cx: px as i32, cy: px as i32 }, flags).ok()?;
             let out = pixels(bmp).filter(|x| x.2.iter().any(|b| *b != 0)).map(|(x, y, mut px)| {
@@ -541,6 +551,140 @@ mod imp {
         (0..26u8).filter(|i| mask & (1 << i) != 0).map(|i| format!("{}:\\", (b'A' + i) as char))
             .filter(|d| matches!(unsafe { GetDriveTypeW(PCWSTR(wide(d.as_ref()).as_ptr())) }, 2..=4))
             .map(PathBuf::from).collect()
+    }
+
+    /// Flashdisk dan kartu memori
+    pub fn removable(p: &Path) -> bool { p.file_name().is_none() && unsafe { GetDriveTypeW(PCWSTR(wide(p.as_os_str()).as_ptr())) == 2 } }
+    pub fn drive_mark() -> u32 { unsafe { GetLogicalDrives() } }
+
+    /// Sambungan HP dan kamera yang aktif; berubah berarti ada yang dicolok atau dicabut.
+    pub fn phone_mark() -> Vec<u16> {
+        use windows::Win32::Devices::DeviceAndDriverInstallation::*;
+        const WPD: windows::core::GUID = windows::core::GUID::from_u128(0x6AC27878_A6FA_4155_BA85_F98F491D4F33);
+        unsafe {
+            let mut n = 0;
+            if CM_Get_Device_Interface_List_SizeW(&mut n, &WPD, PCWSTR::null(), CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS || n < 2 { return vec![]; }
+            let mut b = vec![0u16; n as usize];
+            if CM_Get_Device_Interface_ListW(&WPD, PCWSTR::null(), &mut b, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS { return vec![]; }
+            b
+        }
+    }
+
+    unsafe fn said(i: &IShellItem, how: SIGDN) -> Option<String> {
+        let p = i.GetDisplayName(how).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s
+    }
+    unsafe fn key_of(i: &IShellItem) -> Option<crate::hp::Key> {
+        let p = SHGetIDListFromObject(i).ok()?;
+        let v = std::slice::from_raw_parts(p as *const u8, ILGetSize(Some(p)) as usize).to_vec();
+        CoTaskMemFree(Some(p as *const _));
+        Some(std::sync::Arc::new(v))
+    }
+    unsafe fn thing(i: &IShellItem) -> Option<crate::hp::Thing> {
+        use windows::Win32::System::SystemServices::{SFGAO_FOLDER, SFGAO_STREAM};
+        use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+        const STORE: windows::core::GUID = windows::core::GUID::from_u128(0xB725F130_47EF_101A_A5F1_02608C9EEBAC);
+        const SIZE: PROPERTYKEY = PROPERTYKEY { fmtid: STORE, pid: 12 };
+        const DATE: PROPERTYKEY = PROPERTYKEY { fmtid: STORE, pid: 14 };
+        const FULL: PROPERTYKEY = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x41CF5AE0_F75A_4806_BD87_59C7D9248EB9), pid: 100 };
+        let a = i.GetAttributes(SFGAO_FOLDER | SFGAO_STREAM).unwrap_or_default();
+        let dir = a.contains(SFGAO_FOLDER) && !a.contains(SFGAO_STREAM);
+        let two: Option<IShellItem2> = i.cast().ok();
+        // Nama lengkap dengan akhirannya, walaupun Windows disetel menyembunyikan akhiran.
+        let full = two.as_ref().and_then(|t| t.GetString(&FULL).ok()).and_then(|p| { let s = p.to_string().ok(); CoTaskMemFree(Some(p.0 as *const _)); s }).filter(|s| !s.is_empty());
+        let name = full.or_else(|| said(i, SIGDN_NORMALDISPLAY))?;
+        let size = if dir { 0 } else { two.as_ref().and_then(|t| t.GetUInt64(&SIZE).ok()).unwrap_or(0) };
+        let mtime = two.as_ref().and_then(|t| t.GetFileTime(&DATE).ok()).and_then(|t| crate::apps::filetime((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64));
+        Some(crate::hp::Thing { key: key_of(i)?, name, dir, size, mtime })
+    }
+    unsafe fn inside_of(i: &IShellItem) -> windows::core::Result<Vec<IShellItem>> {
+        let mut v = vec![];
+        let e: IEnumShellItems = match i.BindToHandler(None, &BHID_EnumItems) {
+            Ok(e) => e,
+            Err(_) => {
+                // Jalur lama, untuk perangkat yang tidak mendukung cara di atas.
+                let f: IShellFolder = i.BindToHandler(None, &BHID_SFObject)?;
+                let mut l = None;
+                f.EnumObjects(HWND::default(), (SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0) as u32, &mut l).ok()?;
+                let Some(l) = l else { return Ok(v) };
+                let home = SHGetIDListFromObject(i)?;
+                loop {
+                    let mut b = [std::ptr::null_mut(); 1];
+                    let mut n = 0u32;
+                    let _ = l.Next(&mut b, Some(&mut n));
+                    if n == 0 { CoTaskMemFree(Some(home as *const _)); return Ok(v); }
+                    let whole = ILCombine(Some(home), Some(b[0]));
+                    if let Ok(x) = SHCreateItemFromIDList::<IShellItem>(whole) { v.push(x); }
+                    ILFree(Some(whole));
+                    CoTaskMemFree(Some(b[0] as *const _));
+                }
+            }
+        };
+        loop {
+            let (mut b, mut n) = ([const { None }; 32], 0u32);
+            let r = e.Next(&mut b, Some(&mut n));
+            v.extend(b.into_iter().take(n as usize).flatten());
+            if n == 0 || r.is_err() { return Ok(v); }
+        }
+    }
+    unsafe fn item_of(k: &crate::hp::Key) -> windows::core::Result<IShellItem> {
+        SHCreateItemFromIDList(k.as_ptr() as *const _)
+    }
+
+    pub fn phones() -> Vec<crate::hp::Thing> {
+        unsafe {
+            // Uji tanpa HP: satu folder biasa dianggap sebagai HP.
+            if let Some(d) = std::env::var_os("RAPIIN_HP") {
+                let w = wide(&d);
+                return SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(w.as_ptr()), None).ok().and_then(|i| thing(&i)).map(|mut t| { t.name = "HP Uji".into(); t }).into_iter().collect();
+            }
+            let Ok(pc) = SHCreateItemFromParsingName::<_, _, IShellItem>(windows::core::w!("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"), None) else { return vec![] };
+            inside_of(&pc).unwrap_or_default().iter().filter(|i| said(i, SIGDN_DESKTOPABSOLUTEPARSING).is_some_and(|p| crate::hp::portable(&p))).filter_map(|i| thing(i)).collect()
+        }
+    }
+
+    pub fn phone_list(k: &crate::hp::Key) -> Result<Vec<crate::hp::Thing>, String> {
+        unsafe {
+            let v = item_of(k).and_then(|i| inside_of(&i)).map_err(|_| "Pastikan kabelnya terpasang dan HP tidak terkunci, lalu klik tombol baca ulang di kanan atas.".to_string())?;
+            Ok(v.iter().filter_map(|i| thing(i)).collect())
+        }
+    }
+
+    /// Menyalin satu file atau folder dari HP. Nama yang sudah ada tidak ditimpa.
+    pub fn phone_copy(x: &crate::hp::Thing, to: &Path) -> Result<(), String> {
+        phone_do(|op| unsafe {
+            let w = wide(to.as_os_str());
+            let dir: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None)?;
+            op.CopyItem(&item_of(&x.key)?, &dir, None, None)
+        })
+    }
+
+    fn phone_do(f: impl Fn(&IFileOperation) -> windows::core::Result<()>) -> Result<(), String> {
+        let run = || -> windows::core::Result<bool> {
+            unsafe {
+                let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+                op.SetOperationFlags(FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR | FOF_SILENT | FOF_NOERRORUI | FOF_RENAMEONCOLLISION)?;
+                f(&op)?;
+                op.PerformOperations()?;
+                Ok(!op.GetAnyOperationsAborted()?.as_bool())
+            }
+        };
+        match run() { Ok(true) => Ok(()), Ok(false) => Err("Terhenti di tengah jalan, cek sambungan HP".into()), Err(e) => Err(format!("HP menolak (kode 0x{:08X})", e.code().0 as u32)) }
+    }
+
+    /// Permanen: HP tidak punya Recycle Bin.
+    pub fn phone_drop(x: &crate::hp::Thing) -> Result<(), String> {
+        phone_do(|op| unsafe { op.DeleteItem(&item_of(&x.key)?, None) })
+    }
+    pub fn phone_name(x: &crate::hp::Thing, n: &str) -> Result<(), String> {
+        let w = wide(n.as_ref());
+        phone_do(|op| unsafe { op.RenameItem(&item_of(&x.key)?, PCWSTR(w.as_ptr()), None) })
+    }
+    pub fn phone_make(k: &crate::hp::Key, n: &str) -> Result<(), String> {
+        let w = wide(n.as_ref());
+        phone_do(|op| unsafe { op.NewItem(&item_of(k)?, 0x10, PCWSTR(w.as_ptr()), PCWSTR::null(), None) })
     }
 
     /// Folder tersembunyi atau milik sistem menurut Windows.
@@ -837,7 +981,23 @@ mod imp {
     pub fn corners(_: bool) {}
     pub fn pump() {}
     pub fn fix_icons() {}
-    pub fn all_drives() -> Vec<PathBuf> { drives() }
+    pub fn all_drives() -> Vec<PathBuf> { let mut v = drives(); if Path::new("/tmp/flashdisk").exists() { v.push("/tmp/flashdisk".into()); } v }
+    pub fn removable(p: &Path) -> bool { p == Path::new("/tmp/flashdisk") }
+    pub fn drive_mark() -> u32 { Path::new("/tmp/flashdisk").exists() as u32 }
+    // HP tiruan: folder $RAPIIN_HP, hilang kalau foldernya hilang.
+    fn fake(p: &Path) -> Option<crate::hp::Thing> {
+        let m = std::fs::metadata(p).ok()?;
+        Some(crate::hp::Thing { key: std::sync::Arc::new(p.to_string_lossy().as_bytes().to_vec()), name: p.file_name()?.to_string_lossy().into_owned(), dir: m.is_dir(), size: if m.is_dir() { 0 } else { m.len() }, mtime: m.modified().ok() })
+    }
+    pub fn phone_mark() -> Vec<u16> { phones().iter().map(|_| 1).collect() }
+    pub fn phones() -> Vec<crate::hp::Thing> { std::env::var_os("RAPIIN_HP").and_then(|p| fake(Path::new(&p))).into_iter().collect() }
+    fn real(k: &crate::hp::Key) -> PathBuf { PathBuf::from(String::from_utf8_lossy(k).into_owned()) }
+    pub fn phone_list(k: &crate::hp::Key) -> Result<Vec<crate::hp::Thing>, String> { Ok(std::fs::read_dir(real(k)).map_err(|e| e.to_string())?.flatten().filter_map(|e| fake(&e.path())).collect()) }
+    pub fn phone_copy(x: &crate::hp::Thing, to: &Path) -> Result<(), String> { crate::shift::copy_any(&real(&x.key), to, &std::sync::atomic::AtomicBool::new(false)).map(|_| ()) }
+    pub fn phone_drop(x: &crate::hp::Thing) -> Result<(), String> { let p = real(&x.key); if x.dir { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) }.map_err(|e| e.to_string()) }
+    pub fn phone_name(x: &crate::hp::Thing, n: &str) -> Result<(), String> { let p = real(&x.key); std::fs::rename(&p, p.with_file_name(n)).map_err(|e| e.to_string()) }
+    pub fn phone_make(k: &crate::hp::Key, n: &str) -> Result<(), String> { std::fs::create_dir(real(k).join(n)).map_err(|e| e.to_string()) }
+    pub fn phone_thumb(k: &crate::hp::Key, px: u32) -> Option<(usize, usize, Vec<u8>)> { crate::thumbs::photo(&real(k), px) }
     pub fn hidden(e: &std::fs::DirEntry) -> bool { e.file_name().to_string_lossy().starts_with('.') }
     pub fn cpu_name() -> String { "Prosesor".into() }
     pub fn cpu_times() -> (u64, u64) {

@@ -27,6 +27,7 @@ Aplikasi Windows untuk merapikan isi laptop: pindai, kategorikan, dan hapus file
 - Peta ruang, dan Rapikan Downloads dengan rencana yang bisa dilihat dulu
 - Pencarian sampai ke isi dokumen, dan label warna
 - Layar penuh dengan F11
+- HP dan flashdisk muncul sendiri saat dicolok; isi HP bisa dilihat, disalin atau dipindah ke laptop, diganti namanya, dan dihapus
 - Daftar aplikasi terpasang, kapan terakhir dibuka, dan tombol copot
 - Pengingat kalau ruang disk hampir penuh
 - Riwayat penghapusan
@@ -60,6 +61,7 @@ cargo test
 | File | Isi |
 | --- | --- |
 | `src/rules.rs` | Aturan kunci dan kategori |
+| `src/hp.rs` | HP lewat USB dan pemantau flashdisk |
 | `src/dup.rs` | Pencari file yang isinya sama |
 | `src/live.rs`, `src/isi.rs`, `src/shift.rs`, `src/archive.rs` | Pemantau perubahan, isi dokumen, pindah dan salin, arsip |
 | `src/scan.rs` | Pemindaian dan pemeriksaan sebelum menghapus |

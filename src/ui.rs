@@ -24,6 +24,10 @@ mod tidy;
 mod twin;
 #[path = "ui/cari.rs"]
 mod cari;
+#[path = "ui/hp.rs"]
+mod hp;
+#[path = "ui/kosong.rs"]
+mod kosong;
 #[path = "ui/gulir.rs"]
 mod gulir;
 #[path = "ui/seni.rs"]
@@ -71,6 +75,7 @@ enum Msg {
     Dups(Vec<Vec<String>>),
     Similar(Vec<Vec<String>>),
     Shifted(transfer::Shift),
+    Swept(Vec<(PathBuf, u64, Result<(), String>)>),
     Deleted(Vec<(PathBuf, u64, Result<(), String>)>),
     Undone(Vec<(Entry, Result<PathBuf, String>)>),
     /// Pesan, folder hasil, dan file barunya
@@ -78,7 +83,7 @@ enum Msg {
 }
 
 #[derive(PartialEq, Clone, Copy)]
-enum Tab { Files, Tips, Bin, Projects, Apps, Health, Dups, Cats, Rules, History, Map }
+enum Tab { Files, Tips, Bin, Projects, Apps, Health, Dups, Cats, Rules, History, Map, Phone }
 #[derive(PartialEq, Clone, Copy)]
 enum Sort { Name, Cat, Size, Date, Status }
 #[derive(PartialEq, Clone, Copy)]
@@ -620,7 +625,7 @@ fn resize_edges(ctx: &egui::Context) {
 
 fn title(t: Tab) -> &'static str {
     match t {
-        Tab::Files => "File", Tab::Tips => "Saran", Tab::Bin => "Recycle Bin", Tab::Projects => "Proyek kode", Tab::Apps => "Aplikasi", Tab::Health => "Laptop", Tab::Dups => "Duplikat", Tab::Map => "Peta ruang",
+        Tab::Files => "File", Tab::Tips => "Saran", Tab::Bin => "Recycle Bin", Tab::Projects => "Proyek kode", Tab::Apps => "Aplikasi", Tab::Health => "Laptop", Tab::Dups => "Duplikat", Tab::Map => "Peta ruang", Tab::Phone => "Isi HP",
         Tab::Cats => "Kategori", Tab::Rules => "Aturan", Tab::History => "Riwayat",
     }
 }
@@ -832,6 +837,7 @@ impl App {
                     if !self.cancel.load(Ordering::Relaxed) { self.more.similar = Some(g); }
                 }
                 Msg::Shifted(s) => self.shifted(s),
+                Msg::Swept(r) => self.swept(r),
                 Msg::Undone(r) => self.undone(r),
                 Msg::Fresh(t, d, v) => self.fresh(t, d, v),
                 Msg::Dups(g) => {
@@ -994,7 +1000,8 @@ impl App {
         }
         v.append(&mut late);
         v.append(&mut read);
-        if twin { v = self.twin_sift(v); }
+        let mut twin_rows = vec![];
+        if twin { (v, twin_rows) = self.twin_sift(v); }
         self.media = v.iter().any(|&i| clean::fits(&self.files[i]));
         self.albums.clear();
         self.loose.clear();
@@ -1039,6 +1046,7 @@ impl App {
         }
         self.shown = v.iter().map(|&i| f[i].size).sum();
         self.view = v;
+        if let Some(t) = &mut self.more.twin { t.rows = twin_rows; }
         self.entered = false;
     }
 
@@ -1067,7 +1075,7 @@ impl App {
             Act::Land(d) => return self.land(ctx, d),
             Act::NewFolder(d) => return self.ask_folder_name(d, true),
             Act::RenameDir(d) => return self.ask_folder_name(d, false),
-            Act::DropDir(d) => return self.drop_dir(&d),
+            Act::DropDir(d) => return self.drop_dir(ctx, &d),
             Act::Zip(v) => return self.start_zip(ctx, v),
             Act::Tag(v, n, on) => return self.tag(&v, &n, on),
             Act::NewLabel => return self.new_label(),
@@ -1350,7 +1358,7 @@ let hint = match self.inside.last() { Some(p) => format!("Cari di {}", p.file_na
             ui.interact(ui.available_rect_before_wrap(), ui.id().with("kosong"), egui::Sense::click()).context_menu(|ui| {
                 if ui.add(Button::new("Folder baru").shortcut_text("Ctrl+Shift+N")).clicked() { acts.push(Act::NewFolder(d.clone())); ui.close_menu(); }
                 if ui.add_enabled(self.rx.is_none(), Button::new("Tempel").shortcut_text("Ctrl+V")).clicked() { acts.push(Act::Paste(d.clone())); ui.close_menu(); }
-                if ui.add_enabled(self.rx.is_none() && !self.view.is_empty(), Button::new("Cek isi yang sama")).clicked() { let v = self.view.clone(); self.twin_start(&ctx, &v); ui.close_menu(); }
+                if ui.add_enabled(self.rx.is_none() && !self.view.is_empty(), Button::new("Cek isi yang sama")).clicked() { let v = self.twin_scope(); self.twin_start(&ctx, &v); ui.close_menu(); }
                 if ui.add_enabled(self.rx.is_none(), Button::new("Pindai ulang").shortcut_text("F5")).clicked() { self.start_scan(&ctx); ui.close_menu(); }
             });
             for a in acts { self.apply(&ctx, a); }
@@ -1431,12 +1439,12 @@ let hint = match self.inside.last() { Some(p) => format!("Cari di {}", p.file_na
             ui.label(RichText::new(text).size(13.0).color(muted())).on_hover_text("Klik untuk memilih, klik dua kali untuk membuka, klik kanan untuk pilihan lain");
             if finding { self.deep_bar(ui); }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.media && self.rx.is_none() && ui.add(Button::new(RichText::new(format!("{} Bersihkan", ic::BROOM)).color(accent())).frame(false)).on_hover_text("Lihat foto dan video di sini satu per satu, hapus atau simpan dengan satu tombol").clicked() {
+                if self.media && !finding && self.rx.is_none() && ui.add(Button::new(RichText::new(format!("{} Bersihkan", ic::BROOM)).color(accent())).frame(false)).on_hover_text("Lihat foto dan video di sini satu per satu, hapus atau simpan dengan satu tombol").clicked() {
                     let ids = self.view.clone();
                     self.clean_start(&ui.ctx().clone(), &ids, None);
                 }
-                if self.view.len() > 1 && self.view.len() < self.files.len() && self.rx.is_none() && ui.add(Button::new(RichText::new(format!("{} Cek yang sama", ic::COPY)).color(accent())).frame(false)).on_hover_text("Tandai file di sini yang isinya sama persis, walaupun namanya beda").clicked() {
-                    let ids = self.view.clone();
+                if self.view.len() > 1 && !finding && self.view.len() < self.files.len() && self.rx.is_none() && ui.add(Button::new(RichText::new(format!("{} Cek yang sama", ic::COPY)).color(accent())).frame(false)).on_hover_text("Cari file di sini yang isinya sama persis, walaupun namanya beda. Kalau ada beberapa file yang dipilih, cuma itu yang dibandingkan").clicked() {
+                    let ids = self.twin_scope();
                     self.twin_start(&ctx, &ids);
                 }
                 let on = self.view.iter().all(|&i| self.files[i].sel);
@@ -1447,18 +1455,19 @@ let hint = match self.inside.last() { Some(p) => format!("Cari di {}", p.file_na
         });
         // Pilihan di baris atas bisa baru saja berganti; susun ulang dulu supaya daftar lama tidak ikut tampil.
         self.refresh();
-        if self.more.twin.is_none() { self.empties(ui); }
+        if self.more.twin.is_none() { self.empties(ui); } else { self.twin_kinds(ui); self.refresh(); }
         self.glide(ui.ctx());
         let from = mark(ui);
         if self.view.is_empty() {
             ui.add_space(90.0);
             ui.vertical_centered(|ui| {
-                ui.heading("Sudah bersih");
-                ui.label(RichText::new("Tiap file di sini tinggal satu.").color(muted()));
+                let code = self.more.twin.as_ref().is_some_and(|t| t.only_code());
+                ui.heading(if code { "Tidak ada yang perlu dibersihkan" } else { "Sudah bersih" });
+                ui.label(RichText::new(if code { "Yang isinya sama cuma ada di dalam proyek kode, dan biasanya memang dibutuhkan proyeknya." } else { "Tiap file di sini tinggal satu." }).color(muted()));
             });
             return;
         }
-        if !self.albums.is_empty() { self.albums_view(ui); } else if self.cfg.view > 0 { self.grid(ui); } else { self.table(ui); }
+        if self.more.twin.is_some() { self.twin_view(ui); } else if !self.albums.is_empty() { self.albums_view(ui); } else if self.cfg.view > 0 { self.grid(ui); } else { self.table(ui); }
         slide(ui, from, self.slide);
     }
 
@@ -1515,7 +1524,6 @@ let hint = match self.inside.last() { Some(p) => format!("Cari di {}", p.file_na
                     }
                 }); });
                 r.col(|ui| {
-                    if app.twin_of(e).is_some() { return app.twin_chip(ui, e, None, Some(ui.max_rect().left_center())); }
                     for c in app.marks(e) { let (q, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover()); ui.painter().circle_filled(q.center(), 4.5, c); }
                     ui.add(egui::Label::new(RichText::new(&*e.cat).color(muted())).truncate());
                 });
@@ -1765,7 +1773,6 @@ let hint = match self.inside.last() { Some(p) => format!("Cari di {}", p.file_na
         line(e.name.to_string(), 13.5, ink(), 6.0);
         line(format!("{}, {}", human(e.size), e.cat), 12.0, muted(), 25.0);
         for (k, m) in self.marks(e).into_iter().enumerate() { p.circle(egui::pos2(r.right() - 16.0 - k as f32 * 13.0, r.top() + pic - 8.0), 5.5, m, egui::Stroke::new(1.5_f32, card_bg())); }
-        self.twin_chip(ui, e, Some(r.right_top() + egui::vec2(-12.0, 12.0)), None);
         if let Some(t) = self.snip(e) { line(t.to_string(), 12.0, accent(), 42.0); } else { match &e.lock {
             Some(l) => line(format!("{} {}", ic::LOCK_SIMPLE, l.reason()), 12.0, locked(), 42.0),
             None => match &e.warn {
@@ -2344,12 +2351,6 @@ ui.label("Hanya yang kalau hilang mengganggu laptop: folder Windows, Program Fil
                 return;
             }
             let lock = sel.len() - free.len();
-            ui.label(bold(format!("{} file dipilih", num(sel.len()))));
-            if self.tab == Tab::Files {
-                let shown = self.view.iter().filter(|&&i| self.files[i].sel).count();
-                if shown < sel.len() { ui.label(RichText::new(format!("{} di antaranya tidak tampil", num(sel.len() - shown))).color(locked())); }
-            }
-            if lock > 0 { ui.label(RichText::new(format!("{lock} terkunci")).color(locked())); }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add_enabled(!free.is_empty(), primary(format!("Hapus {} file ({})...", num(free.len()), human(size)), danger())).clicked() {
                     self.confirm = Some(free.iter().map(|&i| { let e = &self.files[i]; Job { warn: e.warn.clone(), path: e.path(), size: e.size, mtime: e.mtime } }).collect());
@@ -2367,6 +2368,15 @@ ui.label("Hanya yang kalau hilang mengganggu laptop: folder Windows, Program Fil
                     ui.menu_button("Ubah kategori", |ui| self.cat_menu(ui, &sel, &mut acts));
                 });
                 if ui.button("Batal pilih").clicked() { for e in &mut self.files { e.sel = false; } self.stale = true; }
+                // Keterangannya memakai sisa tempat, jadi tidak pernah tertimpa tombol.
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(bold(format!("{} file dipilih", num(sel.len())))).truncate());
+                    let shown = if self.tab == Tab::Files { self.view.iter().filter(|&&i| self.files[i].sel).count() } else { sel.len() };
+                    let mut note = vec![];
+                    if shown < sel.len() { note.push(format!("{} tidak tampil", num(sel.len() - shown))); }
+                    if lock > 0 { note.push(format!("{} terkunci", num(lock))); }
+                    if !note.is_empty() { ui.add(egui::Label::new(RichText::new(note.join(", ")).color(locked())).truncate()); }
+                });
             });
         });
         { let ctx = ui.ctx().clone(); for a in acts { self.apply(&ctx, a); } }
@@ -2384,11 +2394,12 @@ ui.label("Hanya yang kalau hilang mengganggu laptop: folder Windows, Program Fil
                     wiped: self.dups.iter().chain(&self.more.similar).flatten().filter(|g| g.iter().all(|n| picked.contains(n))).count() + self.twin_wiped(&picked),
                     warned: jobs.iter().filter(|j| j.warn.is_some()).count(),
                     lines: more::warnings(jobs),
+                    hidden: if self.tab == Tab::Files && jobs.len() > 1 { let v: std::collections::HashSet<String> = self.view.iter().map(|&i| self.files[i].n()).collect(); picked.iter().filter(|p| !v.contains(*p)).count() } else { 0 },
                 });
             }
             let sum = self.more.sum.as_ref().unwrap();
-            let (total, od, wiped, warned) = (sum.total, sum.onedrive, sum.wiped, sum.warned);
-            let (mut go, mut no, mut skip) = (false, false, false);
+            let (total, od, wiped, warned, hidden) = (sum.total, sum.onedrive, sum.wiped, sum.warned, sum.hidden);
+            let (mut go, mut no, mut skip, mut seen) = (false, false, false, false);
             egui::Modal::new("confirm".into()).frame(egui::Frame::popup(&ctx.style()).corner_radius(14).inner_margin(22)).show(ctx, |ui| {
                 let one = jobs.len() == 1;
                 ui.set_width(if one { 420.0 } else { 560.0 });
@@ -2398,6 +2409,7 @@ ui.label("Hanya yang kalau hilang mengganggu laptop: folder Windows, Program Fil
                 } else { ui.heading(format!("Hapus {} file?", num(jobs.len()))); }
                 ui.add(egui::Label::new(RichText::new(format!("{}. Masuk Recycle Bin dulu, jadi masih bisa dikembalikan.", human(total))).color(muted())).wrap());
                 if od > 0 { ui.label(RichText::new(format!("{od} file ada di OneDrive, jadi ikut terhapus di perangkatmu yang lain.")).color(danger())); }
+                if hidden > 0 { ui.add(egui::Label::new(bold(format!("{} file di antaranya tidak tampil di daftar yang sedang kamu lihat.", num(hidden))).color(danger())).wrap()); }
                 for w in &sum.lines { ui.label(RichText::new(w).color(locked())); }
                 if wiped > 0 { ui.label(RichText::new(format!("{wiped} kelompok duplikat terpilih semua, tidak ada salinan yang tersisa.")).color(danger())); }
                 if !one {
@@ -2414,10 +2426,12 @@ ui.label("Hanya yang kalau hilang mengganggu laptop: folder Windows, Program Fil
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     go = ui.add(primary("Hapus", danger())).clicked();
                     if warned > 0 && warned < jobs.len() { skip = ui.button("Lewati yang berperingatan").clicked(); }
+                    if hidden > 0 && hidden < jobs.len() { seen = ui.button("Yang tampil saja").clicked(); }
                     no = ui.button("Batal").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
                 });
             });
-            if skip { if let Some(j) = &mut self.confirm { j.retain(|x| x.warn.is_none()); } }
+            if seen { let v: std::collections::HashSet<String> = self.view.iter().map(|&i| self.files[i].n()).collect(); if let Some(j) = &mut self.confirm { j.retain(|x| v.contains(&norm_path(&x.path))); } }
+            else if skip { if let Some(j) = &mut self.confirm { j.retain(|x| x.warn.is_none()); } }
             else if go { let j = self.confirm.take().unwrap(); self.start_delete(ctx, j); } else if no { self.confirm = None; }
         }
         if self.trash_ask {
@@ -2504,6 +2518,7 @@ impl eframe::App for App {
         self.tab_keys(ctx);
         self.live_tick(ctx);
         self.deep_tick(ctx);
+        self.phone_poll(ctx);
         if std::mem::take(&mut self.more.scanned) { self.tidy_auto(ctx); }
         if !self.more.busy_window() && !ctx.wants_keyboard_input() && self.confirm.is_none() && self.report.is_none() && !self.deleting && self.tab == Tab::Files {
             let (f2, f5, del) = ctx.input(|i| (i.key_pressed(egui::Key::F2), i.key_pressed(egui::Key::F5), i.key_pressed(egui::Key::Delete)));
@@ -2549,6 +2564,11 @@ impl eframe::App for App {
         let changed = self.stale || self.data;
         self.refresh();
         // Jangan tutup di tengah penghapusan, supaya riwayatnya tetap tercatat.
+        if self.more.phone.working() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.more.phone.halt();
+            self.more.toast = more::Toast::new("Menyelesaikan file yang sedang dikirim dari HP, tutup lagi sebentar".into(), vec![]);
+        }
         if (self.deleting || self.more.clean.as_ref().is_some_and(|c| c.busy())) && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.cancel.store(true, Ordering::Relaxed);
@@ -2629,6 +2649,7 @@ impl eframe::App for App {
                         Tab::Dups => self.dups_tab(ui, ctx),
                         Tab::Cats => self.cats_tab(ui),
                         Tab::Map => self.map_tab(ui),
+                        Tab::Phone => self.phone_tab(ui),
                         Tab::Rules => self.rules_tab(ui),
                         _ => self.history_tab(ui),
                     }

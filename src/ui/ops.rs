@@ -30,6 +30,7 @@ impl App {
         picker::valid(n)?;
         let to = dir.join(n);
         std::fs::create_dir(&to).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { "Sudah ada yang bernama itu di sini.".to_string() } else { crate::why::Cause::from_io(&e).text() })?;
+        self.more.hollow.fresh.insert(to.clone());
         self.kids_again([to].into_iter());
         Ok(())
     }

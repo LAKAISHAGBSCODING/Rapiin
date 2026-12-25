@@ -30,7 +30,7 @@ pub fn landing(ui: &Ui, r: egui::Rect) -> bool {
     ui.input(|i| i.pointer.any_released())
 }
 
-fn short(p: &Path) -> String {
+pub fn short(p: &Path) -> String {
     let t = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
     if t.chars().count() > 32 { t.chars().take(30).collect::<String>() + "..." } else { t }
 }
@@ -62,7 +62,7 @@ impl App {
         if self.sifted() { a.files.iter().map(|&i| self.files[i].path()).collect() } else { vec![a.path.to_path_buf()] }
     }
 
-    fn sifted(&self) -> bool {
+    pub fn sifted(&self) -> bool {
         self.cat.is_some() || self.tip.is_some() || self.label.is_some() || !self.search.trim().is_empty() || self.show != Show::All || self.min_mb > 0.0 || self.min_age > 0
     }
 
@@ -244,7 +244,7 @@ impl App {
     pub fn kids_again(&mut self, v: impl Iterator<Item = PathBuf>) {
         let ctx = self.more.ctx.clone();
         let p: HashSet<PathBuf> = v.filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
-        for p in p { self.more.side.again(&ctx, &p); }
+        for p in p { self.more.hollow.renew(&p); self.more.side.again(&ctx, &p); }
     }
 
     pub fn start_zip(&mut self, ctx: &egui::Context, v: Vec<PathBuf>) {
@@ -264,48 +264,6 @@ impl App {
         });
     }
 
-    /// Folder di sini yang tidak punya file untuk ditampilkan, misalnya yang baru dibuat.
-    pub fn empties(&mut self, ui: &mut Ui) {
-        if self.sifted() { return; }
-        let Some(p) = self.here() else { return };
-        let ctx = ui.ctx().clone();
-        let Some(kids) = self.more.side.list(&ctx, &p) else { return };
-        let have: HashSet<&Path> = self.albums.iter().map(|a| &*a.path).collect();
-        let v: Vec<(PathBuf, bool)> = kids.iter().filter(|k| !have.contains(&*k.0) && system_dir(&norm_path(&k.0), &self.sys).is_none()).map(|k| (k.0.clone(), k.2)).collect();
-        if v.is_empty() { return; }
-        let mut acts = vec![];
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-            let n = if self.more.all_empty { v.len().min(200) } else { v.len().min(8) };
-            for (d, empty) in &v[..n] {
-                let t = short(d);
-                let g = ui.painter().layout_no_wrap(t, egui::FontId::proportional(14.0), ink());
-                let (r, resp) = ui.allocate_exact_size(egui::vec2(g.size().x + 46.0, 32.0), egui::Sense::click());
-                ui.painter().rect_filled(r, 10.0, if resp.hovered() { hover() } else { card_bg() });
-                seni::folder(ui, egui::Rect::from_center_size(egui::pos2(r.left() + 19.0, r.center().y), egui::vec2(22.0, 22.0)), side::AMBER);
-                ui.painter().galley(egui::pos2(r.left() + 35.0, r.center().y - g.size().y / 2.0), g, ink());
-                if landing(ui, r) { acts.push(Act::Land(d.clone())); }
-                if resp.clicked() { self.inside.push(d.as_path().into()); self.stale = true; }
-                resp.on_hover_text(if *empty { "Folder kosong" } else { "Isinya tidak ditampilkan Rapiin, misalnya folder sistem atau tersembunyi" }).context_menu(|ui| {
-                    if ui.button("Ganti nama").clicked() { acts.push(Act::RenameDir(d.clone())); ui.close_menu(); }
-                    if ui.button("Sematkan di samping").clicked() { self.pin(d); ui.close_menu(); }
-                    if *empty && ui.button(RichText::new("Hapus folder kosong").color(danger())).clicked() { acts.push(Act::DropDir(d.clone())); ui.close_menu(); }
-                });
-            }
-            if v.len() > 8 && ui.add(Button::new(RichText::new(if self.more.all_empty { "Ringkas".into() } else { format!("+{} lagi", v.len() - 8) }).color(accent())).frame(false)).clicked() { self.more.all_empty ^= true; }
-        });
-        ui.add_space(2.0);
-        for a in acts { self.apply(&ctx, a); }
-    }
-
-    pub fn drop_dir(&mut self, p: &Path) {
-        // remove_dir hanya berhasil kalau foldernya benar-benar kosong.
-        match std::fs::remove_dir(p) {
-            Ok(()) => { self.say(format!("Folder {} dihapus", short(p))); self.kids_again([p.to_path_buf()].into_iter()); }
-            Err(_) => self.say("Folder itu ternyata ada isinya atau sedang dipakai, jadi tidak dihapus"),
-        }
-    }
-
     /// Ctrl+C, X, V, A, dan Ctrl+Shift+N.
     pub fn clip_keys(&mut self, ctx: &egui::Context) {
         use egui::{Event, Key, Modifiers};
@@ -323,7 +281,7 @@ impl App {
         if copy || cut { let mut v = self.units(); if v.is_empty() { v.extend(self.more.last.and_then(|i| self.files.get(i)).map(|e| e.path())); } self.clip(v, cut); }
         if paste { self.more.pasted = now; self.paste(ctx, self.here()); }
         if fresh { if let Some(d) = self.here() { self.apply(ctx, Act::NewFolder(d)); } }
-        if all { for &i in &self.view { self.files[i].sel = true; } }
+        if all && self.more.twin.is_some() { self.twin_pick(); } else if all { for &i in &self.view { self.files[i].sel = true; } }
     }
 
     /// Gambar yang diseret di bawah kursor, seretan keluar jendela, dan file yang dijatuhkan dari aplikasi lain.

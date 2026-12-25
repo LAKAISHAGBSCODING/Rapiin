@@ -6,8 +6,8 @@ use std::path::Path;
 use std::sync::mpsc::Sender;
 
 pub const AMBER: Color32 = Color32::from_rgb(255, 190, 60);
-/// Alamat, punya subfolder, dan benar-benar kosong
-pub type Dirs = Vec<(PathBuf, bool, bool)>;
+/// Alamat, dan punya subfolder atau tidak
+pub type Dirs = Vec<(PathBuf, bool)>;
 
 pub struct Side {
     /// Subfolder yang sudah dibaca; None = sedang dibaca
@@ -75,7 +75,7 @@ impl Side {
         let (tx, c, p) = (self.tx.clone(), ctx.clone(), p.to_path_buf());
         std::thread::spawn(move || {
             let sub = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && !platform::hidden(e)).map(|e| e.path()).collect::<Vec<_>>();
-            let mut v: Dirs = sub(&p).into_iter().map(|d| { let more = !sub(&d).is_empty(); let none = !more && std::fs::read_dir(&d).is_ok_and(|mut r| r.next().is_none()); (d, more, none) }).collect();
+            let mut v: Dirs = sub(&p).into_iter().map(|d| { let more = !sub(&d).is_empty(); (d, more) }).collect();
             v.sort_by_cached_key(|x| label(&x.0).to_lowercase());
             let _ = tx.send((p, v));
             c.request_repaint();
@@ -88,7 +88,7 @@ impl Side {
     }
     /// Baca ulang kalau foldernya sedang dipakai di tampilan.
     pub fn again(&mut self, ctx: &egui::Context, p: &Path) { if self.kids.contains_key(p) { self.load(ctx, p); } }
-    fn drives(&mut self, ctx: &egui::Context) {
+    pub fn drives(&mut self, ctx: &egui::Context) {
         let (tx, rx) = channel();
         self.drives_rx = Some(rx);
         let c = ctx.clone();
@@ -168,11 +168,23 @@ impl App {
                         self.label = None;
                         self.search.clear();
                     }
+                    // Hanya ada selama HP atau flashdisk tercolok.
+                    let usb: Vec<PathBuf> = self.more.side.drives.iter().filter(|d| platform::removable(d)).cloned().collect();
+                    if !usb.is_empty() || !self.more.phone.list.is_empty() { self.side_title(ui, ctx, "Terhubung", false); }
+                    for x in self.more.phone.list.clone() {
+                        let on = self.tab == Tab::Phone && self.more.phone.on(&x.name);
+                        let (r, resp) = row(ui, on, false);
+                        icon(ui, r, 20.0, fi::DEVICE_MOBILE, Color32::from_rgb(52, 199, 89), on);
+                        more::put(ui, ui.painter(), &*x.name, 14.5, if on { Color32::WHITE } else { ink() }, egui::pos2(r.left() + 48.0, r.center().y - 9.0), r.width() - 60.0);
+                        if resp.on_hover_text("Buka isi HP").clicked() { self.phone_open(x); }
+                    }
+                    for d in usb { self.branch(ui, ctx, &[d], None, &mut o); }
+                    self.side_title(ui, ctx, "Folder", true);
                     // Screenshot dari seluruh laptop, di folder mana pun tersimpannya.
                     let (count, size) = self.tips.get(SHOTS).copied().unwrap_or_default();
                     let on = self.tab == Tab::Files && self.tip == Some(SHOTS) && self.inside.is_empty();
                     let (r, resp) = row(ui, on, false);
-                    icon(ui, r, 12.0, fi::CAMERA, Color32::from_rgb(255, 159, 10), on);
+                    icon(ui, r, 20.0, fi::CAMERA, Color32::from_rgb(255, 159, 10), on);
                     ui.painter().text(egui::pos2(r.left() + 48.0, r.center().y), egui::Align2::LEFT_CENTER, "Screenshot", egui::FontId::proportional(14.5), if on { Color32::WHITE } else { ink() });
                     if count > 0 { tail(ui, r, human(size), on); }
                     if resp.on_hover_text(format!("{} screenshot dari seluruh lokasi yang dipindai", num(count))).clicked() {
@@ -183,7 +195,6 @@ impl App {
                         self.label = None;
                         self.search.clear();
                     }
-                    self.side_title(ui, ctx, "Folder", true);
                     for (k, p) in self.cfg.pins.clone().iter().enumerate() { self.branch(ui, ctx, &[PathBuf::from(p)], Some(k), &mut o); }
                     self.side_labels(ui);
                     if let Some(d) = std::env::var_os("OneDrive").map(PathBuf::from).filter(|d| d.is_absolute()) {
@@ -191,7 +202,7 @@ impl App {
                         self.branch(ui, ctx, &[d], None, &mut o);
                     }
                     self.side_title(ui, ctx, "Drive", false);
-                    for d in self.more.side.drives.clone() { self.branch(ui, ctx, &[d], None, &mut o); }
+                    for d in self.more.side.drives.clone().into_iter().filter(|d| !platform::removable(d)) { self.branch(ui, ctx, &[d], None, &mut o); }
                     ui.add_space(10.0);
                 });
             });
@@ -251,7 +262,7 @@ impl App {
         }
         let known = self.more.side.known.iter().find(|k| k.0 == *p).map(|k| (k.1, k.2));
         let cloud = std::env::var_os("OneDrive").is_some_and(|d| Path::new(&d) == p);
-        let (g, c) = known.unwrap_or(if p.file_name().is_none() { (fi::HARD_DRIVE, Color32::from_rgb(142, 142, 147)) } else if cloud { (fi::CLOUD, Color32::from_rgb(10, 132, 255)) } else { (if open { fi::FOLDER_OPEN } else { fi::FOLDER }, AMBER) });
+        let (g, c) = known.unwrap_or(if p.file_name().is_none() { (if platform::removable(p) { fi::USB } else { fi::HARD_DRIVE }, Color32::from_rgb(142, 142, 147)) } else if cloud { (fi::CLOUD, Color32::from_rgb(10, 132, 255)) } else { (if open { fi::FOLDER_OPEN } else { fi::FOLDER }, AMBER) });
         icon(ui, egui::Rect::from_min_size(egui::pos2(r.left(), r.top()), egui::vec2(r.width(), 34.0)), x + 14.0 - r.left(), g, c, on);
         let left = x + 42.0;
         // Ukuran folder dihitung dari hasil pindai, hal yang tidak ditampilkan Explorer.
@@ -296,7 +307,7 @@ impl App {
         });
         if !open { return; }
         match self.more.side.kids.get(p).cloned() {
-            Some(Some(v)) => for (d, _, _) in v.iter().take(400) { let mut c = chain.to_vec(); c.push(d.clone()); self.branch(ui, ctx, &c, None, o); },
+            Some(Some(v)) => for (d, _) in v.iter().take(400) { let mut c = chain.to_vec(); c.push(d.clone()); self.branch(ui, ctx, &c, None, o); },
             _ => { let (r, _) = row(ui, false, false); ui.painter().text(egui::pos2(x + 42.0, r.center().y), egui::Align2::LEFT_CENTER, "Membaca...", egui::FontId::proportional(13.0), muted()); }
         }
     }

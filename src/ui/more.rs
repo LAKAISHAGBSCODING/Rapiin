@@ -22,7 +22,7 @@ pub struct Toast {
 
 impl Toast {
     pub fn new(text: String, undo: Vec<Entry>) -> Option<Self> {
-        Some(Toast { left: if undo.is_empty() { 4.0 } else { 8.0 }, text, undo, go: None, back: vec![] })
+        Some(Toast { left: if undo.is_empty() { (text.chars().count() as f32 * 0.08).clamp(4.0, 12.0) } else { 8.0 }, text, undo, go: None, back: vec![] })
     }
     pub fn with(mut self, go: Option<PathBuf>) -> Self {
         if go.is_some() { self.left = 8.0; }
@@ -55,6 +55,8 @@ pub struct Summary {
     pub total: u64,
     pub onedrive: usize,
     pub wiped: usize,
+    /// Dipilih tapi tidak ada di daftar yang sedang tampil
+    pub hidden: usize,
     pub warned: usize,
     pub lines: Vec<String>,
 }
@@ -89,7 +91,7 @@ pub fn watch() {
             let t = SINCE.load(Ordering::Relaxed);
             if t == 0 || t == noted || clock().saturating_sub(t) < 5 { continue; }
             noted = t;
-            let page = [Tab::Files, Tab::Tips, Tab::Bin, Tab::Projects, Tab::Apps, Tab::Health, Tab::Dups, Tab::Cats, Tab::Rules, Tab::History, Tab::Map]
+            let page = [Tab::Files, Tab::Tips, Tab::Bin, Tab::Projects, Tab::Apps, Tab::Health, Tab::Dups, Tab::Cats, Tab::Rules, Tab::History, Tab::Map, Tab::Phone]
                 .into_iter().find(|p| *p as usize == PAGE.load(Ordering::Relaxed)).map_or("?", title);
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(cfg_dir().join("macet.txt")) {
@@ -124,6 +126,7 @@ pub struct More {
     /// Diminta dari menu klik kanan: pindah (2) atau salin (3)
     pub take: Option<u8>,
     pub bag: Vec<PathBuf>,
+    pub phone: hp::Phone,
     pub wheel: gulir::Wheel,
     /// Ada file yang dipilih, kapan terakhir diperiksa, dan sisa pemeriksaan setelah klik
     pub picking: bool,
@@ -140,7 +143,7 @@ pub struct More {
     /// Ctrl+V sedang ditahan, dan kapan terakhir menempel
     pub held: bool,
     pub pasted: f64,
-    pub all_empty: bool,
+    pub hollow: kosong::Hollow,
     pub label: Option<label::Edit>,
     pub map: map::Map,
     pub tidy: Option<tidy::Tidy>,
@@ -200,14 +203,14 @@ pub struct More {
 impl More {
     pub fn new(ctx: &egui::Context) -> Self {
         More {
-            rev: 0, scan_rev: 0, sum: None, picker: None, last_dir: None, player: None, auto: false, screen: false, after: None, clean: None, viewer: None, unpack: None, rename: None, run: None, side: side::Side::new(), take: None, bag: vec![], wheel: gulir::Wheel::new(), picking: false, picked_at: -1.0, poked: 0, made: vec![], ctx: ctx.clone(), live: None, live_off: false, live_rx: None, live_at: 0.0, live_full: -90.0, live_small: 0.0, held: false, pasted: -1.0, all_empty: false, label: None, map: map::Map::new(), tidy: None, tidied: false, scanned: false, twin: None, twin_for: None, deep: Default::default(), flung: vec![], toast: None, scanning: false, since: None, screen_on: false, wide: false, full_on: false, awake: 0.0, volume: 0.8, mute: false,
+            rev: 0, scan_rev: 0, sum: None, picker: None, last_dir: None, player: None, auto: false, screen: false, after: None, clean: None, viewer: None, unpack: None, rename: None, run: None, side: side::Side::new(), take: None, bag: vec![], phone: hp::Phone::new(ctx), wheel: gulir::Wheel::new(), picking: false, picked_at: -1.0, poked: 0, made: vec![], ctx: ctx.clone(), live: None, live_off: false, live_rx: None, live_at: 0.0, live_full: -90.0, live_small: 0.0, held: false, pasted: -1.0, hollow: kosong::Hollow::new(), label: None, map: map::Map::new(), tidy: None, tidied: false, scanned: false, twin: None, twin_for: None, deep: Default::default(), flung: vec![], toast: None, scanning: false, since: None, screen_on: false, wide: false, full_on: false, awake: 0.0, volume: 0.8, mute: false,
             hover: None, picked: None, last: None, preview: None, big: Thumbs::large(ctx), text: Default::default(), similar: None,
             sim: false, report_moved: false, heavy: None, heavy_rx: None, heavy_ask: false, heavy_fail: false, apps: None, apps_rx: None, apps_old: false, app_wait: vec![], app_gone: channel(), app_pic: HashMap::new(), app_pic_rx: None, apps_sort: 0,
             apps_q: String::new(), app_ask: None, index_rx: None, hide_low: false, startup: platform::at_startup(),
         }
     }
     pub fn busy_window(&self) -> bool {
-        self.preview_open() || self.label.is_some() || self.tidy.is_some() || self.heavy_ask || self.app_ask.is_some()
+        self.preview_open() || self.hollow.ask.is_some() || self.phone.busy_window() || self.label.is_some() || self.tidy.is_some() || self.heavy_ask || self.app_ask.is_some()
     }
     pub fn preview_open(&self) -> bool {
         self.preview.is_some() || self.picker.is_some() || self.viewer.is_some() || self.rename.is_some() || self.run.is_some()
@@ -860,6 +863,7 @@ impl App {
             1 => { self.cfg.in_use_folders.insert(norm_path(&p)); self.changed(); }
             4 => if let Some((z, only)) = self.more.unpack.take() { self.unpack(ctx, z, only, Some(p)); },
             5 => if !self.cfg.pins.iter().any(|x| norm(x) == norm_path(&p)) { self.pin(&p); },
+            6 => self.phone_take(p),
             _ => { let v = std::mem::take(&mut self.more.bag); self.shift(ctx, v.into_iter().map(|f| (f, p.clone())).collect(), what == 2); }
         }
     }
@@ -1195,6 +1199,8 @@ impl App {
         self.picker_modal(ctx);
         self.label_modal(ctx);
         self.tidy_modal(ctx);
+        self.sweep_modal(ctx);
+        self.phone_modals(ctx);
         self.heavy_modal(ctx);
         self.heavy_fail_modal(ctx);
         self.app_modal(ctx);
