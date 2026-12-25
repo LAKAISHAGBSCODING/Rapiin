@@ -31,7 +31,7 @@ pub struct Pane {
     count: usize,
 }
 
-/// Tab yang menemani tab sekarang. `pane` hanya ada kalau dua-duanya tab laptop.
+/// Tab yang menemani tab sekarang. Isinya bebas: Beranda, laptop, atau HP, termasuk dua-duanya HP yang sama.
 pub struct Pair { pub id: u64, pub pane: Option<Box<Pane>> }
 
 impl App {
@@ -79,49 +79,31 @@ impl App {
         if let Some(p) = &mut d.pane { self.pane_swap(p); }
         d.id = me;
         (self.more.pair, self.cfg.tab_on) = (Some(d), k);
-        self.tab = if self.on_phone_tab() { Tab::Phone } else { Tab::Files };
+        self.tab_page();
     }
 
     /// Tampilkan tab k sebagai yang dipakai, ditemani tab o.
     pub fn stage(&mut self, k: usize, o: usize) {
         let (a, b) = (self.cfg.tabs[k].clone(), self.cfg.tabs[o].clone());
         self.more.pair = None;
-        // Isi HP cuma dibuka satu dalam satu waktu.
-        if k == o || (a.phone.is_some() && b.phone.is_some()) { return self.tab_use(k); }
+        if k == o { return self.tab_use(k); }
+        self.cfg.tab_on = o;
+        self.tab_fill(&b);
+        let mut p = Box::new(Pane::default());
+        self.pane_swap(&mut p);
         self.cfg.tab_on = k;
-        let mut pane = None;
-        match (&a.phone, &b.phone) {
-            (Some(n), _) => { self.tab_fill(&b); self.tab = Tab::Phone; self.phone_show(n); }
-            (_, Some(n)) => { self.tab_fill(&a); self.tab = Tab::Files; self.phone_show(n); }
-            _ => {
-                self.tab_fill(&b);
-                let mut p = Box::new(Pane::default());
-                self.pane_swap(&mut p);
-                self.tab_fill(&a);
-                self.tab = Tab::Files;
-                pane = Some(p);
-            }
-        }
-        self.more.pair = Some(Pair { id: b.id, pane });
+        self.tab_fill(&a);
+        self.more.pair = Some(Pair { id: b.id, pane: Some(p) });
+        self.tab_page();
     }
 
-    /// Tombol dua panel: HP kalau ada, kalau tidak tab sebelahnya, kalau tidak ada juga dibuatkan.
+    /// Tombol dua panel: ditemani tab sebelahnya. Kalau cuma ada satu tab, dibuatkan Beranda baru untuk diisi sesukanya.
     pub fn pair_toggle(&mut self) {
-        if self.more.pair.take().is_some() { let k = self.cfg.tab_on; return self.tab_use(k); }
+        if self.more.pair.take().is_some() { return; }
         self.tab_keep();
         let (k, n) = (self.cfg.tab_on, self.cfg.tabs.len());
-        let phone = self.on_phone_tab();
-        let near = |want: &dyn Fn(&SavedTab) -> bool| (k + 1..n).chain((0..k).rev()).find(|&i| want(&self.cfg.tabs[i]));
-        let o = if phone { near(&|t| t.phone.is_none()) } else { near(&|t| t.phone.is_some()) };
-        let (k, o) = match o {
-            Some(o) => (k, o),
-            None if phone => { let t = self.tab_blank(None); self.cfg.tabs.insert(k, t); (k + 1, k) }
-            None => match self.more.phone.list.first().map(|x| x.name.clone()) {
-                Some(name) => { let t = self.tab_blank(Some(name)); self.cfg.tabs.insert(k + 1, t); (k, k + 1) }
-                None => match near(&|_| true) { Some(o) => (k, o), None => { let t = self.tab_blank(None); self.cfg.tabs.insert(k + 1, t); (k, k + 1) } },
-            },
-        };
-        self.stage(k, o);
+        if n == 1 { let t = self.tab_blank(); self.cfg.tabs.push(t); }
+        self.stage(k, if k + 1 < self.cfg.tabs.len() { k + 1 } else { k - 1 });
         self.save();
     }
 
@@ -143,7 +125,7 @@ impl App {
         self.thumbs.hold = true;
         // Selalu kiri dulu baru kanan. Kalau urutannya ikut berganti, klik pertama di panel satunya tidak terbaca.
         for right in [false, true] {
-            if self.mate().is_none() || !matches!(self.tab, Tab::Files | Tab::Phone) { break; }
+            if self.mate().is_none() || !matches!(self.tab, Tab::Files | Tab::Phone | Tab::Home) { break; }
             if side(self) == right { self.half(ui, half(right)); continue; }
             // Tombol keyboard hanya untuk tab yang dipakai.
             let keys = ctx.input_mut(|i| std::mem::take(&mut i.events));
@@ -151,7 +133,7 @@ impl App {
             self.flip();
             let now = self.tab_id();
             self.half(ui, half(right));
-            if self.tab_id() == now && self.mate().is_some() && matches!(self.tab, Tab::Files | Tab::Phone) { self.flip(); }
+            if self.tab_id() == now && self.mate().is_some() && matches!(self.tab, Tab::Files | Tab::Phone | Tab::Home) { self.flip(); }
             self.more.quiet = false;
             ctx.input_mut(|i| i.events = keys);
         }
@@ -159,7 +141,7 @@ impl App {
         self.more.barred = false;
     }
 
-    fn one(&mut self, ui: &mut Ui) { if self.tab == Tab::Phone { self.phone_page(ui) } else { self.files_tab(ui) } }
+    fn one(&mut self, ui: &mut Ui) { match self.tab { Tab::Phone => self.phone_page(ui), Tab::Home => self.home_page(ui), _ => self.files_tab(ui) } }
 
     fn half(&mut self, ui: &mut Ui, r: egui::Rect) {
         let id = self.tab_id();
@@ -174,7 +156,7 @@ impl App {
         ui.painter().rect_stroke(r.expand(2.0), 12.0, egui::Stroke::new(2.0_f32, accent()), egui::StrokeKind::Inside);
         if !ui.input(|i| i.pointer.any_released()) { return; }
         if self.tab == Tab::Phone {
-            if let Some(h) = DragAndDrop::take_payload::<transfer::Haul>(&ctx) { self.phone_put(h.0.clone(), None); }
+            self.phone_drop(&ctx, None);
         } else if let Some(d) = self.here() { self.land(&ctx, d); } else {
             DragAndDrop::clear_payload(&ctx);
             self.more.toast = more::Toast::new("Buka folder tujuannya dulu di panel ini, baru lepaskan filenya".into(), vec![]);

@@ -11,7 +11,7 @@ use std::path::Path;
 /// Yang sedang diseret, dan tab asalnya.
 pub struct Haul(pub Vec<PathBuf>, pub u64);
 /// Yang diseret dari tab HP.
-pub struct Carry(pub Vec<crate::hp::Thing>, pub u64);
+pub struct Carry(pub Vec<crate::hp::Thing>, pub u64, pub hp::Src);
 
 /// Tab asal dari yang sedang diseret.
 pub fn carried(ctx: &egui::Context) -> Option<u64> {
@@ -98,7 +98,8 @@ impl App {
             if v.is_empty() { return self.say("Belum ada file yang disalin"); }
             let Some(d) = dir else { return self.say("Buka folder tujuannya dulu, lalu Ctrl+V"); };
             if cut { self.more.phone.clip = (vec![], false); }
-            return self.phone_take(v, d, cut);
+            let src = self.more.phone.clip_from.clone();
+            return self.phone_take(v, d, cut, src);
         };
         let Some(d) = dir else { return self.say("Buka folder tujuannya dulu, lalu Ctrl+V"); };
         self.shift(ctx, v.into_iter().map(|p| (p, d.clone())).collect(), cut);
@@ -337,7 +338,7 @@ impl App {
     /// Barang dilepas di folder. Tahan Ctrl untuk menyalin.
     pub fn land(&mut self, ctx: &egui::Context, d: PathBuf) {
         // Dicek dulu jenisnya: egui membuang barangnya kalau diambil dengan jenis yang salah.
-        if let Some(c) = DragAndDrop::payload::<Carry>(ctx) { DragAndDrop::clear_payload(ctx); return self.phone_take(c.0.clone(), d, false); }
+        if let Some(c) = DragAndDrop::payload::<Carry>(ctx) { DragAndDrop::clear_payload(ctx); return self.phone_take(c.0.clone(), d, false, c.2.clone()); }
         let Some(h) = DragAndDrop::take_payload::<Haul>(ctx) else { return };
         let copy = ctx.input(|i| i.modifiers.command);
         self.shift(ctx, h.0.iter().map(|p| (p.clone(), d.clone())).collect(), !copy);

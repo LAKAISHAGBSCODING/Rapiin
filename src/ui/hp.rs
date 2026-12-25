@@ -19,7 +19,40 @@ fn dye(k: &str) -> Color32 {
 /// Satu file HP yang sedang dibuka.
 struct Look { x: Thing, kind: &'static str, job: Option<Fetch>, got: Option<(PathBuf, Tray)>, pic: Option<egui::TextureHandle>, err: Option<String>, since: std::time::Instant }
 
+/// Yang dilihat satu tab HP. Tiap tab punya sendiri; yang sedang tidak dipakai disimpan di Phone::views.
+#[derive(Default)]
+struct View { at: Vec<Thing>, folder: bool, items: Option<Result<Vec<Thing>, String>>, ask: u64, skip: bool, hops: Vec<usize>, top: bool, sel: HashSet<Key>, kind: Option<&'static str>, order: usize, shown: Vec<usize>, tally: Vec<(&'static str, usize, u64)>, stale: bool, seen: u64, dirty: bool }
+
+/// Catatan isi satu HP, dipakai bersama oleh semua tabnya.
+#[derive(Default)]
+struct Store { book: Book, next: Option<Book>, part: Option<String>, old: bool, scan: Option<Scan>, fresh: f64, root: Option<Thing> }
+
+/// Asal barang: nama HP dan foldernya.
+#[derive(Default, Clone)]
+pub struct Src { phone: String, at: String }
+
+/// Pekerjaan yang sedang berjalan: folder HP yang berubah, dan alamat folder yang ikut diproses.
+#[derive(Default)]
+struct Job { src: Src, dirs: Vec<(Key, String)>, to: Option<(Key, String)> }
+
 pub struct Phone {
+    /// Tab yang sedang dimuat, tab HP lainnya, HP yang sedang dimuat, dan HP lainnya
+    seat: u64,
+    views: HashMap<u64, View>,
+    which: String,
+    stores: HashMap<String, Store>,
+    root: Option<Thing>,
+    /// Naik tiap kali catatan isi HP berubah, supaya tab lain tahu harus menyusun ulang
+    ver: u64,
+    seen: u64,
+    dirty: bool,
+    tick: u64,
+    /// Isi HP pernah tidak terbaca, misalnya masih terkunci; dicoba lagi begitu foldernya bisa dibuka
+    again: bool,
+    job: Job,
+    /// Asal isi `bag` dan `clip`
+    pub from: Src,
+    pub clip_from: Src,
     link: Link,
     pics: Pics,
     pub list: Vec<Thing>,
@@ -68,31 +101,91 @@ pub struct Phone {
 
 impl Phone {
     pub fn new(ctx: &egui::Context) -> Self {
-        Phone { link: Link::start(ctx), pics: Pics::new(ctx), list: vec![], space: HashMap::new(), at: vec![], folder: false, items: None, ask: 0, book: Book::default(), next: None, part: None, old: false, scan: None, skip: false, hops: vec![], fresh: 0.0, top: true, sel: HashSet::new(), kind: None, order: 0, shown: vec![], tally: vec![], stale: true, bag: (vec![], false), clip: (vec![], false), going: None, stop: Default::default(), erase: None, name: None, look: None, guest: None }
+        Phone { seat: 0, views: HashMap::new(), which: String::new(), stores: HashMap::new(), root: None, ver: 1, seen: 0, dirty: false, tick: 0, again: false, job: Job::default(), from: Src::default(), clip_from: Src::default(), link: Link::start(ctx), pics: Pics::new(ctx), list: vec![], space: HashMap::new(), at: vec![], folder: false, items: None, ask: 0, book: Book::default(), next: None, part: None, old: false, scan: None, skip: false, hops: vec![], fresh: 0.0, top: true, sel: HashSet::new(), kind: None, order: 0, shown: vec![], tally: vec![], stale: true, bag: (vec![], false), clip: (vec![], false), going: None, stop: Default::default(), erase: None, name: None, look: None, guest: None }
     }
     fn load(&mut self) {
-        self.ask += 1;
+        self.tick += 1;
+        (self.ask, self.dirty, self.again) = (self.tick, false, true);
         (self.items, self.sel, self.stale) = (None, HashSet::new(), true);
         if let Some(x) = self.at.last() { let _ = self.link.tx.send(Ask::List(self.ask, x.key.clone())); }
     }
-    fn gather(&mut self, ctx: &egui::Context) {
-        let Some(x) = self.at.first() else { return };
-        self.scan = Some(Scan::start(ctx, x.key.clone(), None));
+    /// Baca seluruh isi HP. `full` = jangan pakai catatan lama, dipakai tombol baca ulang.
+    fn gather(&mut self, ctx: &egui::Context) { self.gather_all(ctx, false) }
+    fn gather_all(&mut self, ctx: &egui::Context, full: bool) {
+        let Some(x) = &self.root else { return };
+        self.scan = Some(Scan::start(ctx, x.key.clone(), None, (!full && !self.book.all.is_empty()).then(|| self.book.clone())));
         self.part = None;
         self.next = (!self.book.all.is_empty()).then(Book::default);
-        (self.stale, self.fresh) = (true, 0.0);
+        self.fresh = 0.0;
+        self.touch();
     }
-    /// Cuma folder yang sedang dibuka yang berubah, jadi cuma itu yang dibaca ulang.
-    fn gather_here(&mut self, ctx: &egui::Context) {
-        if self.scan.is_some() || !self.folder || self.at.len() < 2 { return self.gather(ctx); }
-        let at = self.spot();
-        self.scan = Some(Scan::start(ctx, self.at[self.at.len() - 1].key.clone(), Some(at.clone())));
+    /// Cuma folder ini yang berubah, jadi cuma itu yang dibaca ulang.
+    fn gather_part(&mut self, ctx: &egui::Context, (k, at): (Key, String)) {
+        if self.scan.is_some() || at.is_empty() { return self.gather(ctx); }
+        self.scan = Some(Scan::start(ctx, k, Some(at.clone()), None));
         (self.part, self.next) = (Some(at), Some(Book::default()));
     }
-    /// Penunjuk dari catatan lama diganti dengan yang baru dibaca. None kalau file itu belum terbaca lagi.
-    fn sure(&self, v: Vec<Thing>) -> Option<Vec<Thing>> {
-        if !self.old || self.folder { return Some(v); }
-        self.next.as_ref()?.same(&self.book, &v)
+    /// Mulai membaca HP ini kalau belum. Dipanggil begitu dicolok, jadi saat tabnya dibuka isinya sudah siap.
+    fn ready(&mut self, ctx: &egui::Context, x: Thing) {
+        if self.root.is_none() {
+            let old = Book::open(&x.key);
+            (self.root, self.old, self.next) = (Some(x), old.is_some(), None);
+            self.book = old.unwrap_or_default();
+        } else if self.scan.is_some() || !self.book.all.is_empty() { return; }
+        // Tadi mungkin masih terkunci, jadi dicoba lagi.
+        self.gather(ctx);
+    }
+    fn touch(&mut self) { self.ver += 1; self.stale = true; }
+    fn view_swap(&mut self, v: &mut View) {
+        use std::mem::swap;
+        swap(&mut self.at, &mut v.at); swap(&mut self.folder, &mut v.folder); swap(&mut self.items, &mut v.items); swap(&mut self.ask, &mut v.ask);
+        swap(&mut self.skip, &mut v.skip); swap(&mut self.hops, &mut v.hops); swap(&mut self.top, &mut v.top); swap(&mut self.sel, &mut v.sel);
+        swap(&mut self.kind, &mut v.kind); swap(&mut self.order, &mut v.order); swap(&mut self.shown, &mut v.shown); swap(&mut self.tally, &mut v.tally);
+        swap(&mut self.stale, &mut v.stale); swap(&mut self.seen, &mut v.seen); swap(&mut self.dirty, &mut v.dirty);
+    }
+    fn store_to(&mut self, name: &str) {
+        if self.which == name { return; }
+        let mut s = self.stores.remove(name).unwrap_or_default();
+        use std::mem::swap;
+        swap(&mut self.book, &mut s.book); swap(&mut self.next, &mut s.next); swap(&mut self.part, &mut s.part); swap(&mut self.old, &mut s.old);
+        swap(&mut self.scan, &mut s.scan); swap(&mut self.fresh, &mut s.fresh); swap(&mut self.root, &mut s.root);
+        let was = std::mem::replace(&mut self.which, name.into());
+        if !was.is_empty() { self.stores.insert(was, s); }
+    }
+    /// Muat keadaan tab ini, tanpa membaca apa pun dari HP.
+    fn seat_to(&mut self, id: u64, name: &str) {
+        if self.seat != id {
+            let mut v = self.views.remove(&id).unwrap_or(View { top: true, stale: true, ..Default::default() });
+            self.view_swap(&mut v);
+            let was = std::mem::replace(&mut self.seat, id);
+            if was != 0 { self.views.insert(was, v); }
+        }
+        self.store_to(name);
+        if self.seen != self.ver { self.stale = true; }
+    }
+    /// Isi folder di HP ini berubah: semua tab yang membukanya dibaca ulang saat tampil.
+    fn reload(&mut self, name: &str) {
+        for v in self.views.values_mut() { if v.at.first().is_some_and(|x| x.name == name) { v.dirty = true; } }
+        if self.on(name) { self.load(); }
+    }
+    /// Nama folder yang sedang dibuka tab ini, untuk judul tabnya.
+    pub fn place(&self, id: u64) -> Option<&str> {
+        let (folder, at) = if self.seat == id { (self.folder, &self.at) } else { let v = self.views.get(&id)?; (v.folder, &v.at) };
+        at.last().filter(|_| folder && at.len() > 2).map(|x| x.name.as_str())
+    }
+    pub fn src(&self) -> Src { Src { phone: self.which.clone(), at: self.spot() } }
+    /// Isi folder yang diminta sudah datang.
+    fn listed(&mut self, r: Result<Vec<Thing>, String>) {
+        // Penyimpanannya cuma satu: langsung masuk.
+        if let (1, Ok([one])) = (self.at.len(), r.as_deref()) { if one.dir { let one = one.clone(); self.at.push(one); return self.load(); } }
+        (self.items, self.stale) = (Some(r), true);
+        // Sedang menyaring dan isinya cuma satu folder: langsung masuk, tidak perlu diklik satu-satu.
+        if self.skip && self.scan.is_none() {
+            self.arrange();
+            let one = match (&self.items, &self.shown[..]) { (Some(Ok(v)), [i]) if v[*i].dir => Some(v[*i].clone()), _ => None };
+            if let Some(x) = one { self.at.push(x); return self.load(); }
+        }
+        self.skip = false;
     }
     fn source(&self) -> &[Thing] { if self.folder { match &self.items { Some(Ok(v)) => v, _ => &[] } } else { &self.book.all } }
     fn back(&mut self) {
@@ -119,7 +212,7 @@ impl Phone {
     }
     /// Sedang menyaring: yang dikerjakan hanya jenis itu, bukan seluruh foldernya. None kalau isi HP belum selesai dibaca.
     fn spread(&self, v: Vec<Thing>) -> Option<Vec<Thing>> {
-        let Some(k) = self.kind.filter(|_| self.folder && v.iter().any(|x| x.dir)) else { return self.sure(v) };
+        let Some(k) = self.kind.filter(|_| self.folder && v.iter().any(|x| x.dir)) else { return Some(v) };
         if self.scan.is_some() || self.old { return None; }
         let at = self.spot();
         Some(v.into_iter().flat_map(|x| if x.dir { self.book.under(&joined(&at, &x.name), k) } else { vec![x] }).collect())
@@ -136,7 +229,8 @@ impl Phone {
         self.shown.iter().map(|&i| &v[i]).filter(|x| self.sel.contains(&x.key)).cloned().collect()
     }
     /// Pekerjaan yang mengubah HP atau laptop, satu per satu.
-    fn begin(&mut self, n: usize, first: String, verb: &'static str) -> Arc<AtomicBool> {
+    fn begin(&mut self, n: usize, first: String, verb: &'static str, job: Job) -> Arc<AtomicBool> {
+        self.job = job;
         self.stop = Default::default();
         self.going = Some((0, n, first, verb));
         self.sel.clear();
@@ -144,6 +238,7 @@ impl Phone {
     }
     fn arrange(&mut self) {
         if !std::mem::take(&mut self.stale) { return; }
+        self.seen = self.ver;
         let (v, at) = (self.source(), self.spot());
         let mut m = Sums::default();
         let kinds: Vec<&'static str> = v.iter().map(|x| if x.dir { "" } else { kind(&x.name) }).collect();
@@ -164,6 +259,7 @@ impl Phone {
     }
 }
 
+fn dirs_of(v: &[Thing], at: &str) -> Vec<(Key, String)> { v.iter().filter(|x| x.dir).map(|x| (x.key.clone(), joined(at, &x.name))).collect() }
 fn joined(at: &str, name: &str) -> String { let n = name.to_lowercase(); if at.is_empty() { n } else { format!("{at}/{n}") } }
 fn total(s: &Sums, k: Option<&str>) -> (usize, u64) { match k { Some(k) => s[slot(k)], None => s.iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)) } }
 
@@ -171,28 +267,40 @@ impl App {
     /// Dari menu kiri: buka tab HP ini.
     pub fn phone_open(&mut self, x: Thing) { self.tab_phone(&x.name); }
 
-    /// Tab HP tampil. Isinya hanya dibaca kalau belum pernah.
-    pub fn phone_show(&mut self, name: &str) {
-        let p = &mut self.more.phone;
-        if p.on(name) { return; }
-        let Some(x) = p.list.iter().find(|x| x.name == name).cloned() else { return };
-        let old = Book::open(&x.key);
-        p.hops.clear();
-        (p.at, p.folder, p.kind, p.old) = (vec![x], false, None, old.is_some());
-        (p.book, p.next) = (old.unwrap_or_default(), None);
+    /// Tab HP yang sekarang dipakai: muat keadaannya. Isinya hanya dibaca kalau belum pernah.
+    pub fn phone_sit(&mut self) {
+        let id = self.tab_id();
+        let Some(name) = self.cfg.tabs.get(self.cfg.tab_on).and_then(|t| t.phone.clone()) else { return };
         let ctx = self.more.ctx.clone();
-        self.more.phone.gather(&ctx);
-        self.more.phone.load();
+        let p = &mut self.more.phone;
+        p.seat_to(id, &name);
+        if p.on(&name) { if p.dirty { p.load(); } return; }
+        let Some(x) = p.list.iter().find(|x| x.name == name).cloned() else { p.at.clear(); return };
+        p.hops.clear();
+        p.sel.clear();
+        (p.at, p.folder, p.kind) = (vec![x.clone()], false, None);
+        p.ready(&ctx, x);
+        p.load();
     }
 
-    /// Tab HP ditutup.
-    pub fn phone_rest(&mut self) {
+    /// Tab HP ditutup atau dipakai untuk yang lain. Catatan isi HP-nya tetap disimpan.
+    pub fn phone_leave(&mut self, id: u64) {
         let p = &mut self.more.phone;
-        p.at.clear();
-        (p.scan, p.items, p.erase, p.name) = (None, None, None, None);
-        (p.book, p.next, p.shown) = (Book::default(), None, vec![]);
-        p.sel.clear();
+        if p.seat != id { p.views.remove(&id); return; }
+        p.view_swap(&mut View::default());
+        p.seat = 0;
+        (p.erase, p.name) = (None, None);
         self.phone_close_look();
+    }
+
+    /// HP dicabut.
+    fn phone_gone(&mut self, name: &str) {
+        let p = &mut self.more.phone;
+        p.views.retain(|_, v| !v.at.first().is_some_and(|x| x.name == name));
+        p.stores.remove(name);
+        let on = p.on(name);
+        if p.which == name { p.store_to(""); p.stores.remove(name); }
+        if on { let id = self.more.phone.seat; self.phone_leave(id); }
     }
 
     fn phone_close_look(&mut self) {
@@ -202,25 +310,39 @@ impl App {
         if let Some((path, tray)) = l.got { std::thread::spawn(move || { player::wait_free(&path); drop(tray); }); }
     }
 
-    pub fn phone_poll(&mut self, ctx: &egui::Context) {
-        if self.more.viewer.is_none() { self.more.phone.guest = None; }
+    /// Terima hasil bacaan isi HP yang sedang dimuat.
+    fn phone_drain(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
+        let mut note = None;
         let p = &mut self.more.phone;
         if let Some(s) = &p.scan {
             let done;
             let was = p.book.all.len();
-            loop { match s.rx.try_recv() { Ok((at, v)) => p.next.as_mut().unwrap_or(&mut p.book).add(at, v), Err(e) => { done = e == std::sync::mpsc::TryRecvError::Disconnected; break; } } }
+            loop { match s.rx.try_recv() { Ok((at, v, n)) => { let b = p.next.as_mut().unwrap_or(&mut p.book); if let Some(n) = n { b.count(at.clone(), n); } b.add(at, v) } Err(e) => { done = e == std::sync::mpsc::TryRecvError::Disconnected; break; } } }
             if done {
-                let whole = p.scan.take().is_some_and(|s| s.whole.load(Ordering::Acquire));
+                let (whole, spent) = p.scan.take().map_or((false, 0.0), |s| (s.whole.load(Ordering::Acquire), s.born.elapsed().as_secs_f32()));
+                let all = p.part.is_none();
                 // HP tercabut di tengah jalan: catatan lama lebih baik daripada yang separuh.
                 match (p.next.take(), p.part.take()) { (Some(b), Some(at)) if whole => p.book.swap(&at, b), (Some(b), None) if whole => (p.book, p.old) = (b, false), _ => {} }
-                if whole && !p.old { if let Some(x) = p.at.first() { p.book.save(&x.key); } }
+                if whole && !p.old { if let Some(x) = &p.root {
+                    p.book.save(&x.key);
+                    if all { note = Some(format!("HP  {}: {} file dibaca dalam {spent:.1} detik ({})", x.name, num(p.book.all.len()), platform::phone_way(&x.key))); }
+                } }
             }
             // Selagi dibaca, susunannya disegarkan sesekali saja dan tidak saat kamu sedang menggulir atau memilih.
             let calm = p.top && p.sel.is_empty() && p.look.is_none();
-            if done || (p.book.all.len() > was && ((p.shown.is_empty() && !p.folder) || (calm && now - p.fresh > 1.0))) { (p.stale, p.fresh) = (true, now); }
+            if done || (p.book.all.len() > was && ((p.shown.is_empty() && !p.folder) || (calm && now - p.fresh > 1.0))) { p.fresh = now; p.touch(); }
             else if p.book.all.len() > was { ctx.request_repaint_after(std::time::Duration::from_millis(1500)); }
         }
+        if let Some(t) = note { self.log_line(t); }
+    }
+
+    pub fn phone_poll(&mut self, ctx: &egui::Context) {
+        if self.more.viewer.is_none() { self.more.phone.guest = None; }
+        let now = ctx.input(|i| i.time);
+        self.phone_drain(ctx);
+        let p = &mut self.more.phone;
+        if p.again && p.scan.is_none() && p.at.len() > 1 && matches!(&p.items, Some(Ok(v)) if !v.is_empty()) { p.again = false; if p.book.all.is_empty() { p.gather(ctx); } }
         while let Ok(t) = self.more.phone.link.rx.try_recv() {
             let p = &mut self.more.phone;
             match t {
@@ -230,25 +352,30 @@ impl App {
                     p.list = v;
                     for n in gone {
                         self.more.phone.clip = (vec![], false);
-                        if self.more.phone.on(&n) { self.phone_rest(); }
+                        self.phone_gone(&n);
                         self.tab_unplug(&n);
                         self.more.toast = Toast::new(format!("{n} sudah dicabut"), vec![]);
+                    }
+                    // Langsung dibaca di belakang layar, tidak menunggu tabnya dibuka.
+                    let p = &mut self.more.phone;
+                    for x in p.list.clone() {
+                        let was = p.which.clone();
+                        p.store_to(&x.name);
+                        p.ready(ctx, x);
+                        if !was.is_empty() && p.seat != 0 { p.store_to(&was); }
                     }
                     if let (Some(n), false) = (new, now < 8.0) { self.more.toast = Toast::new(format!("{n} tersambung, buka dari menu kiri"), vec![]); }
                 }
                 Tell::Space(n, a, b) => { p.space.insert(n, (a, b)); }
                 Tell::Drives => { self.more.side.drives(ctx); self.read_disks(); }
-                Tell::List(n, r) => if n == p.ask {
-                    // Penyimpanannya cuma satu: langsung masuk.
-                    if let (1, Ok([one])) = (p.at.len(), r.as_deref()) { if one.dir { let one = one.clone(); p.at.push(one); p.load(); continue; } }
-                    (p.items, p.stale) = (Some(r), true);
-                    // Sedang menyaring dan isinya cuma satu folder: langsung masuk, tidak perlu diklik satu-satu.
-                    if p.skip && p.scan.is_none() {
-                        p.arrange();
-                        let one = match (&p.items, &p.shown[..]) { (Some(Ok(v)), [i]) if v[*i].dir => Some(v[*i].clone()), _ => None };
-                        if let Some(x) = one { p.at.push(x); p.load(); continue; }
-                    }
-                    p.skip = false;
+                Tell::List(n, r) => {
+                    if n == p.ask { p.listed(r); continue; }
+                    // Milik tab HP lain: dimuat sebentar, lalu dikembalikan.
+                    let Some((id, name)) = p.views.iter().find(|v| v.1.ask == n).and_then(|(id, v)| Some((*id, v.at.first()?.name.clone()))) else { continue };
+                    let (was, which) = (p.seat, p.which.clone());
+                    p.seat_to(id, &name);
+                    p.listed(r);
+                    if was == 0 { let mut v = View::default(); p.view_swap(&mut v); p.views.insert(id, v); p.seat = 0; p.store_to(&which); } else { p.seat_to(was, &which); }
                 },
                 Tell::Going(a, b, n) => if let Some(g) = &mut p.going { (g.0, g.1) = (a, b); g.2 = std::path::Path::new(&n).file_name().map_or(n.clone(), |x| x.to_string_lossy().into_owned()); },
                 Tell::Done(verb, ok, bad, to) => {
@@ -259,19 +386,28 @@ impl App {
                     self.log_lines(std::iter::once(format!("HP  {t}")).chain(bad.iter().map(|(n, e)| format!("HP  {n}: {e}"))).collect());
                     let p = &mut self.more.phone;
                     p.sel.clear();
-                    match verb {
-                        "disalin" => {}
-                        "dihapus dari HP" | "dipindahkan" => if n > 0 {
-                            let at = p.spot();
+                    if n > 0 && verb != "disalin" {
+                        let job = std::mem::take(&mut p.job);
+                        let which = p.which.clone();
+                        p.store_to(&job.src.phone);
+                        if matches!(verb, "dihapus dari HP" | "dipindahkan" | "dipindahkan di HP") {
                             let gone: HashSet<Key> = ok.into_iter().collect();
-                            let dirs: Vec<String> = match &p.items { Some(Ok(v)) => v.iter().filter(|x| x.dir && gone.contains(&x.key)).map(|x| joined(&at, &x.name)).collect(), _ => vec![] };
+                            let dirs: Vec<String> = job.dirs.into_iter().filter(|d| gone.contains(&d.0)).map(|d| d.1).collect();
                             p.book.forget(&gone, &dirs);
                             if let Some(b) = &mut p.next { b.forget(&gone, &dirs); }
-                            p.stale = true;
-                            if p.folder { p.load(); }
                         }
-                        // Nama atau isinya baru, jadi penunjuknya perlu dibaca lagi.
-                        _ => if n > 0 { if verb != "dikirim ke HP" { p.kind = None; } p.load(); p.gather_here(ctx); }
+                        if matches!(verb, "diganti namanya" | "dibuat") { p.kind = None; }
+                        p.touch();
+                        let name = p.which.clone();
+                        p.store_to(&which);
+                        p.reload(&name);
+                        // Ada isi baru: folder itu saja yang dibaca lagi.
+                        if let Some((phone, to)) = job.to.map(|(k, at)| at.split_once('\n').map_or((name.clone(), (k.clone(), at.clone())), |(a, b)| (a.to_string(), (k.clone(), b.to_string())))) {
+                            p.store_to(&phone);
+                            p.gather_part(ctx, to);
+                            p.store_to(&which);
+                            if phone != name { p.reload(&phone); }
+                        }
                     }
                     self.read_disks();
                     let here = self.here();
@@ -282,21 +418,46 @@ impl App {
     }
 
     /// Salin ke laptop, atau pindahkan kalau `away`.
-    pub fn phone_take(&mut self, v: Vec<Thing>, to: PathBuf, away: bool) {
+    pub fn phone_take(&mut self, v: Vec<Thing>, to: PathBuf, away: bool, src: Src) {
         if v.is_empty() { return; }
         if self.more.phone.going.is_some() { self.more.toast = Toast::new("Tunggu pekerjaan HP yang sedang berjalan selesai dulu".into(), vec![]); return; }
         let need = self.more.phone.weigh(&v).1;
         if let Some((free, _)) = platform::space(&to) { if need + (200 << 20) > free { self.more.toast = Toast::new(format!("Ruang di laptop tidak cukup. Butuh {}, sisa {}", human(need), human(free)), vec![]); return; } }
         let p = &mut self.more.phone;
-        let stop = p.begin(v.len(), v[0].name.clone(), if away { "Memindahkan" } else { "Menyalin" });
+        let job = Job { dirs: dirs_of(&v, &src.at), src, to: None };
+        let stop = p.begin(v.len(), v[0].name.clone(), if away { "Memindahkan" } else { "Menyalin" }, job);
         let _ = p.link.tx.send(Ask::Take(v, to, away, stop));
     }
 
     /// Tempel file laptop ke folder HP yang sedang dibuka.
     fn phone_paste(&mut self) {
         let say = |t: &str| Toast::new(t.into(), vec![]);
-        let Some((v, _)) = platform::clip_get() else { self.more.toast = say("Salin dulu filenya di tab laptop dengan Ctrl+C"); return };
+        let Some((v, _)) = platform::clip_get() else {
+            // Yang disalin di tab HP.
+            let (v, cut) = self.more.phone.clip.clone();
+            if v.is_empty() { self.more.toast = say("Belum ada file yang disalin"); return; }
+            if cut { self.more.phone.clip = (vec![], false); }
+            let src = self.more.phone.clip_from.clone();
+            return self.phone_relay(v, None, cut, src);
+        };
         self.phone_put(v, None);
+    }
+
+    /// Dari folder HP ke folder HP lain: ke `to`, atau ke folder yang sedang dibuka.
+    pub fn phone_relay(&mut self, v: Vec<Thing>, to: Option<Thing>, away: bool, src: Src) {
+        let say = |t: &str| Toast::new(t.into(), vec![]);
+        let p = &mut self.more.phone;
+        if v.is_empty() { return; }
+        if to.is_none() && (!p.folder || p.at.len() < 2) { self.more.toast = say("Di tab HP pilih Folder, buka folder tujuannya, lalu coba lagi"); return; }
+        if p.going.is_some() { self.more.toast = say("Tunggu pekerjaan HP yang sedang berjalan selesai dulu"); return; }
+        let (k, at) = match &to { Some(x) => (x.key.clone(), joined(&p.spot(), &x.name)), None => (p.at[p.at.len() - 1].key.clone(), p.spot()) };
+        // Dilepas di tempatnya sendiri, atau folder ke dalam dirinya sendiri.
+        if v.iter().all(|x| x.home == k) { return; }
+        let dirs = dirs_of(&v, &src.at);
+        if src.phone == p.which && dirs.iter().any(|d| at == d.1 || at.starts_with(&format!("{}/", d.1))) { self.more.toast = say("Folder tidak bisa ditaruh di dalam dirinya sendiri"); return; }
+        let job = Job { src, dirs, to: Some((k.clone(), format!("{}\n{at}", p.which))) };
+        let stop = p.begin(v.len(), v[0].name.clone(), if away { "Memindahkan di HP" } else { "Menyalin di HP" }, job);
+        let _ = p.link.tx.send(Ask::Relay(v, k, away, stop));
     }
 
     /// Kirim file laptop ke folder HP ini, atau ke folder yang sedang dibuka.
@@ -307,7 +468,7 @@ impl App {
         if to.is_none() && (!p.folder || p.at.len() < 2) { self.more.toast = say("Di tab HP pilih Folder, buka folder tujuannya, lalu coba lagi"); return; }
         if p.going.is_some() { self.more.toast = say("Tunggu pekerjaan HP yang sedang berjalan selesai dulu"); return; }
         let k = to.unwrap_or_else(|| p.at[p.at.len() - 1].key.clone());
-        let stop = p.begin(v.len(), v[0].file_name().unwrap_or_default().to_string_lossy().into_owned(), "Mengirim ke HP");
+        let stop = p.begin(v.len(), v[0].file_name().unwrap_or_default().to_string_lossy().into_owned(), "Mengirim ke HP", Job { src: p.src(), dirs: vec![], to: Some((p.at[p.at.len() - 1].key.clone(), p.spot())) });
         let _ = p.link.tx.send(Ask::Put(v, k, stop));
     }
 
@@ -323,6 +484,13 @@ impl App {
         }
         let (job, err) = match Fetch::start(ctx, x.clone(), photo) { Ok(j) => (Some(j), None), Err(e) => (None, Some(e)) };
         self.more.phone.look = Some(Look { x, kind: k, job, got: None, pic: None, err, since: std::time::Instant::now() });
+    }
+
+    /// Barang seretan dilepas di tab HP: di folder `to`, atau di folder yang sedang dibuka.
+    pub fn phone_drop(&mut self, ctx: &egui::Context, to: Option<Thing>) {
+        use egui::DragAndDrop as D;
+        if let Some(c) = D::payload::<transfer::Carry>(ctx) { D::clear_payload(ctx); self.phone_relay(c.0.clone(), to, false, c.2.clone()); }
+        else if let Some(h) = D::take_payload::<transfer::Haul>(ctx) { self.phone_put(h.0.clone(), to.map(|x| x.key)); }
     }
 
     fn phone_keys(&mut self, ctx: &egui::Context) {
@@ -354,7 +522,8 @@ impl App {
         let Some(v) = self.phone_spread(v) else { return };
         if v.is_empty() { return; }
         platform::clip_clear();
-        self.more.toast = Toast::new(format!("{} item dari HP {}. Buka folder di tab laptop, lalu Ctrl+V", num(v.len()), if cut { "siap dipindah" } else { "disalin" }), vec![]);
+        self.more.toast = Toast::new(format!("{} item dari HP {}. Buka folder tujuan, lalu Ctrl+V", num(v.len()), if cut { "siap dipindah" } else { "disalin" }), vec![]);
+        self.more.phone.clip_from = self.more.phone.src();
         self.more.phone.clip = (v, cut);
     }
 
@@ -364,6 +533,7 @@ impl App {
         // Panel sempit saat berdampingan: keterangan yang kurang perlu disembunyikan.
         let slim = ui.available_width() < 660.0;
         let ctx = ui.ctx().clone();
+        self.phone_drain(&ctx);
         if self.more.phone.at.is_empty() { ui.add_space(90.0); ui.vertical_centered(|ui| ui.heading("HP tidak tersambung")); return; }
         // Nomor urut di "shown" harus selalu cocok dengan daftarnya, kalau tidak file yang salah bisa kepilih.
         self.more.phone.arrange();
@@ -409,7 +579,7 @@ impl App {
                     } else {
                         let s = p.source();
                         let size: u64 = p.shown.iter().map(|&i| s[i].size).sum();
-                        let t = if p.scan.is_some() && !p.old && p.next.is_none() { format!("Membaca HP... {} file", num(p.book.all.len())) } else { format!("{} file, {}", num(p.shown.len()), human(size)) };
+                        let t = format!("{} file, {}", num(p.shown.len()), human(size));
                         ui.add(egui::Label::new(RichText::new(t).size(13.0).color(muted())).truncate());
                     }
                 });
@@ -425,8 +595,22 @@ impl App {
                     let r = if size > 0 { r.on_hover_text(human(size)) } else { r };
                     if r.clicked() { (p.kind, p.stale) = (k, true); p.sel.clear(); }
                 }
-                if p.folder && p.scan.is_some() && p.next.is_none() { ui.label(RichText::new("Masih menghitung isi HP...").size(13.0).color(muted())); }
             });
+        }
+        // Kemajuan membaca HP. Pengecekan ulang yang memakai catatan lama cukup diam-diam, kecuali kalau lama.
+        if let Some(s) = p.scan.as_ref().filter(|s| p.part.is_none() && (p.next.is_none() || s.born.elapsed().as_secs() >= 3)) {
+            let w = s.way.lock().unwrap().clone();
+            let part = w.share(if p.next.is_some() { p.book.all.len() } else { 0 });
+            let still = w.moved.elapsed().as_secs();
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(if slim { 90.0 } else { 160.0 }, 6.0), egui::Sense::hover());
+                ui.painter().rect_filled(r, 3.0, fill());
+                ui.painter().rect_filled(r.with_max_x(r.left() + r.width() * part.max(0.02)), 3.0, accent());
+                ui.label(bold(format!("{}%", (part * 100.0) as u32)).size(13.0));
+                let t = format!("{}, {} file. Sekarang di {}{}", if p.next.is_some() { "Mengecek yang baru" } else { "Membaca HP" }, num(w.files), w.now, if still >= 4 { format!(", menunggu jawaban HP {still} detik") } else { String::new() });
+                ui.add(egui::Label::new(RichText::new(t).size(13.0).color(muted())).truncate());
+            });
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         if let Some((a, b, n, verb)) = &p.going {
             ui.horizontal(|ui| {
@@ -482,7 +666,7 @@ impl App {
                         let k = if x.dir { "" } else { kind(&x.name) };
                         let (r, resp) = ui.allocate_exact_size(egui::vec2(w, h), if root { egui::Sense::click() } else { egui::Sense::click_and_drag() });
                         if resp.drag_started_by(egui::PointerButton::Primary) { drag = Some(if p.sel.contains(&x.key) { p.picked() } else { vec![x.clone()] }); }
-                        if x.dir && !root && egui::DragAndDrop::has_payload_of_type::<transfer::Haul>(ui.ctx()) && transfer::landing(ui, r) { drop = Some(x.key.clone()); }
+                        if x.dir && !root && !egui::DragAndDrop::payload::<transfer::Carry>(ui.ctx()).is_some_and(|c| c.0.iter().any(|y| y.key == x.key)) && transfer::landing(ui, r) { drop = Some(x.clone()); }
                         let low = x.name.to_lowercase();
                         let pic = if seen(k) { p.pics.get(x) } else { None };
                         let hot = ui.rect_contains_pointer(r);
@@ -549,6 +733,11 @@ impl App {
                     });
                 });
                 end = out.state.offset.y;
+                // Beberapa baris di bawah layar disiapkan duluan, supaya menggulir tidak menunggu.
+                if grid {
+                    let from = ((end + area.height()) / (h + gap)) as usize * cols;
+                    for &i in p.shown.iter().skip(from + cols).take(cols * 3) { if let Some(x) = p.book.all.get(i) { if seen(kind(&x.name)) { p.pics.get(x); } } }
+                }
             });
             p.top = end < 10.0;
             p.pics.end(&ctx, !free);
@@ -568,18 +757,18 @@ impl App {
         }
         if let Some(v) = erase { if let Some(v) = self.phone_spread(v) { self.more.phone.erase = Some(v); } }
         let p = &mut self.more.phone;
-        if let Some(n) = name.and_then(|n: Option<Thing>| match n { Some(x) => Some(p.sure(vec![x])?.pop()), None => Some(None) }) { let t = n.as_ref().map_or("Folder baru".into(), |x| x.name.clone()); p.name = Some((n, t, None)); }
+        if let Some(n) = name { let t = n.as_ref().map_or("Folder baru".into(), |x| x.name.clone()); p.name = Some((n, t, None)); }
         if up == Some(0) { p.back(); }
         else if let Some(k) = up { p.skip = false; p.at.truncate(k); p.load(); }
         else if let Some(x) = into { p.skip = p.kind.is_some(); p.hops.push(p.at.len()); p.at.push(x); p.load(); }
-        else if again { p.load(); p.gather(&ctx); }
-        if let Some((v, away)) = take.and_then(|(v, a)| Some((self.phone_spread(v)?, a))) { self.more.phone.bag = (v, away); self.ask_folder(&ctx, 6, if away { "Pindahkan dari HP ke folder" } else { "Salin dari HP ke folder" }); }
+        else if again { p.load(); p.gather_all(&ctx, true); }
+        if let Some((v, away)) = take.and_then(|(v, a)| Some((self.phone_spread(v)?, a))) { self.more.phone.from = self.more.phone.src(); self.more.phone.bag = (v, away); self.ask_folder(&ctx, 6, if away { "Pindahkan dari HP ke folder" } else { "Salin dari HP ke folder" }); }
         if let Some((v, cut)) = clip { self.phone_clip(v, cut); }
         if let Some(x) = look { self.phone_look(&ctx, x); }
         if paste { self.phone_paste(); }
         // Diseret ke tab laptop yang berdampingan, atau ke folder di menu kiri.
-        if let Some(v) = drag.and_then(|v| self.phone_spread(v)) { egui::DragAndDrop::set_payload(&ctx, transfer::Carry(v, self.tab_id())); }
-        if let Some(k) = drop { if let Some(h) = egui::DragAndDrop::take_payload::<transfer::Haul>(&ctx) { self.phone_put(h.0.clone(), Some(k)); } }
+        if let Some(v) = drag.and_then(|v| self.phone_spread(v)) { egui::DragAndDrop::set_payload(&ctx, transfer::Carry(v, self.tab_id(), self.more.phone.src())); }
+        if let Some(x) = drop { self.phone_drop(&ctx, Some(x)); }
     }
 
     /// Foto, video, atau lagu dari HP, dengan panah untuk pindah ke yang berikutnya.
@@ -674,7 +863,7 @@ impl App {
             let next = pos.and_then(|p| if step < 0 { v[..p].iter().rev().find(|x| !x.dir && (seen(kind(&x.name)) || kind(&x.name) == "Audio")).copied() } else { v[p + 1..].iter().find(|x| !x.dir && (seen(kind(&x.name)) || kind(&x.name) == "Audio")).copied() }).cloned();
             if let Some(x) = next { self.phone_look(ctx, x); }
         } else if erase { self.phone_close_look(); if let Some(v) = self.phone_spread(vec![x]) { self.more.phone.erase = Some(v); } }
-        else if let Some(away) = take { self.phone_close_look(); if let Some(v) = self.phone_spread(vec![x]) { self.more.phone.bag = (v, away); self.ask_folder(ctx, 6, if away { "Pindahkan dari HP ke folder" } else { "Salin dari HP ke folder" }); } }
+        else if let Some(away) = take { self.phone_close_look(); if let Some(v) = self.phone_spread(vec![x]) { self.more.phone.from = self.more.phone.src(); self.more.phone.bag = (v, away); self.ask_folder(ctx, 6, if away { "Pindahkan dari HP ke folder" } else { "Salin dari HP ke folder" }); } }
         else if close || hide { self.phone_close_look(); }
     }
 
@@ -701,7 +890,8 @@ impl App {
             });
             if go {
                 let v = p.erase.take().unwrap();
-                let stop = p.begin(v.len(), v[0].name.clone(), "Menghapus");
+                let job = Job { dirs: dirs_of(&v, &p.spot()), src: p.src(), to: None };
+                let stop = p.begin(v.len(), v[0].name.clone(), "Menghapus", job);
                 let _ = p.link.tx.send(Ask::Drop(v, stop));
             } else if no || hide { p.erase = None; }
         }
@@ -732,6 +922,7 @@ impl App {
                 let same = matches!(&p.items, Some(Ok(v)) if p.folder && v.iter().any(|y| y.name.to_lowercase() == n.to_lowercase() && x.as_ref().is_none_or(|x| x.key != y.key)));
                 if err.is_none() && same { err = Some("Sudah ada yang bernama itu di sini."); }
                 if err.is_none() {
+                    p.job = Job { src: p.src(), dirs: vec![], to: p.at.last().map(|d| (d.key.clone(), p.spot())) };
                     match (&x, p.at.last()) { (Some(x), _) => { if x.name != n { let _ = p.link.tx.send(Ask::Name(x.clone(), n)); } } (None, Some(d)) => { let _ = p.link.tx.send(Ask::Make(d.key.clone(), n)); } _ => {} }
                     return;
                 }

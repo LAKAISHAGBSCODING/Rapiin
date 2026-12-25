@@ -55,6 +55,8 @@ fn labels() -> Vec<(String, [u8; 3])> {
 pub struct SavedTab {
     /// Tab ini milik HP dengan nama ini
     pub phone: Option<String>,
+    /// Tab baru yang belum dibawa ke mana-mana
+    pub home: bool,
     pub inside: Vec<String>,
     pub cat: Option<String>,
     /// Pencarian, saran, dan status hanya diingat selama Rapiin terbuka.

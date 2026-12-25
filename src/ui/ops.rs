@@ -54,7 +54,6 @@ impl App {
     /// Tampilkan foldernya di Rapiin, pengganti "Lihat di Explorer".
     pub fn show_place(&mut self, ctx: &egui::Context, p: &std::path::Path) {
         let Some(d) = p.parent() else { return };
-        self.tab = Tab::Files;
         self.tab_new(None);
         self.go_folder(ctx, vec![d.into()]);
         if let Some(e) = self.files.iter_mut().find(|e| *e.folder == *d && p.file_name().is_some_and(|n| *n == *e.name)) { e.sel = true; }

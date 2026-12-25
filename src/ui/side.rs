@@ -118,6 +118,85 @@ impl App {
         }
     }
 
+    /// Beranda: semua tempat yang bisa dibuka, dalam satu halaman.
+    pub fn home_page(&mut self, ui: &mut Ui) {
+        if !self.more.barred { self.tab_bar(ui); }
+        if self.tab != Tab::Home { return; }
+        enum Go { All, Shots, Phone(crate::hp::Thing), Dir(PathBuf) }
+        struct Spot { go: Go, icon: &'static str, color: Color32, name: String, info: String, room: Option<(u64, u64)> }
+        const GREY: Color32 = Color32::from_rgb(142, 142, 147);
+        let side = &mut self.more.side;
+        let usb: Vec<PathBuf> = side.drives.iter().filter(|d| platform::removable(d)).cloned().collect();
+        let disks = &self.disks;
+        let disk = |d: &PathBuf| Spot { go: Go::Dir(d.clone()), icon: if platform::removable(d) { fi::USB } else { fi::HARD_DRIVE }, color: GREY, name: label(d), info: String::new(), room: disks.iter().find(|x| norm(&x.0) == norm_path(d)).map(|x| (x.1, x.2)) };
+        let mut link: Vec<Spot> = self.more.phone.list.iter().map(|x| Spot { name: x.name.clone(), info: "HP tersambung".into(), room: self.more.phone.room(&x.name), go: Go::Phone(x.clone()), icon: fi::DEVICE_MOBILE, color: Color32::from_rgb(52, 199, 89) }).collect();
+        link.extend(usb.iter().map(&disk));
+        let shots = self.tips.get(SHOTS).copied().unwrap_or_default();
+        let mut dirs = vec![
+            Spot { go: Go::All, icon: fi::FILES, color: Color32::from_rgb(0, 122, 255), name: "Semua file".into(), info: format!("{} file, {}", num(self.all.0), human(self.all.1)), room: None },
+            Spot { go: Go::Shots, icon: fi::CAMERA, color: Color32::from_rgb(255, 159, 10), name: "Screenshot".into(), info: format!("{} file, {}", num(shots.0), human(shots.1)), room: None },
+        ];
+        for p in self.cfg.pins.iter().map(PathBuf::from) {
+            let (icon, color) = side.known.iter().find(|k| k.0 == p).map_or((fi::FOLDER, AMBER), |k| (k.1, k.2));
+            let size = side.size(&p);
+            dirs.push(Spot { name: label(&p), info: if size > 0 { human(size) } else { "Kosong".into() }, go: Go::Dir(p), icon, color, room: None });
+        }
+        let drives: Vec<Spot> = side.drives.iter().filter(|d| !platform::removable(d)).map(&disk).collect();
+        let (mut hit, mut fresh, mut land) = (None, false, None);
+        let ctx = ui.ctx().clone();
+        egui::ScrollArea::vertical().id_salt("beranda").auto_shrink(false).show(ui, |ui| {
+            for (title, list) in [("Terhubung", link), ("Folder", dirs), ("Drive", drives)] {
+                if list.is_empty() { continue; }
+                ui.add_space(8.0);
+                ui.label(bold(title).size(15.0));
+                ui.add_space(2.0);
+                let full = ui.available_width() - 12.0;
+                let cols = (full / 210.0).floor().max(1.0) as usize;
+                let w = (full - 8.0 * (cols - 1) as f32) / cols as f32;
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                let mut list = list.into_iter().peekable();
+                while list.peek().is_some() {
+                    ui.horizontal(|ui| for x in list.by_ref().take(cols) {
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 66.0), egui::Sense::click());
+                        ui.painter().rect_filled(r, 14.0, card_bg());
+                        if resp.hovered() { ui.painter().rect_stroke(r, 14.0, egui::Stroke::new(1.0_f32, duo([200, 200, 210], [90, 90, 96])), egui::StrokeKind::Inside); }
+                        let b = egui::Rect::from_center_size(egui::pos2(r.left() + 32.0, r.center().y), egui::vec2(38.0, 38.0));
+                        if x.icon == fi::FOLDER { seni::folder(ui, b, x.color); } else { seni::tile(ui, b, x.icon, x.color); }
+                        more::put(ui, ui.painter(), &*x.name, 14.5, ink(), egui::pos2(r.left() + 62.0, r.top() + 13.0), w - 72.0);
+                        let info = x.room.map_or(x.info, |(free, all)| if w < 250.0 { format!("sisa {}", human(free)) } else { format!("sisa {} dari {}", human(free), human(all)) });
+                        more::put(ui, ui.painter(), info, 12.0, muted(), egui::pos2(r.left() + 62.0, r.top() + 34.0), w - 72.0);
+                        if let Some((free, all)) = x.room.filter(|r| r.1 > 0) {
+                            let l = egui::Rect::from_min_size(egui::pos2(r.left() + 62.0, r.bottom() - 11.0), egui::vec2(w - 76.0, 4.0));
+                            ui.painter().rect_filled(l, 2.0, fill());
+                            ui.painter().rect_filled(l.with_max_x(l.left() + l.width() * (1.0 - free as f32 / all as f32).clamp(0.0, 1.0)), 2.0, accent());
+                        }
+                        if let Go::Dir(p) = &x.go { if transfer::landing(ui, r) { land = Some(p.clone()); } }
+                        let new = resp.middle_clicked();
+                        let go = resp.clicked() || new;
+                        resp.context_menu(|ui| if ui.button("Buka di tab baru").clicked() { fresh = true; ui.close_menu(); });
+                        if go || (fresh && hit.is_none()) { hit = Some(x.go); fresh |= new; }
+                    });
+                }
+                ui.spacing_mut().item_spacing.y = 4.0;
+            }
+        });
+        if let Some(p) = land { self.land(&ctx, p); }
+        let Some(go) = hit else { return };
+        if fresh { self.tab_new(None); }
+        match go {
+            Go::Phone(x) => self.phone_open(x),
+            Go::Dir(p) => self.go_folder(&ctx, vec![p]),
+            Go::All | Go::Shots => {
+                self.tab = Tab::Files;
+                self.inside.clear();
+                (self.cat, self.label, self.show, self.min_mb, self.min_age) = (None, None, Show::All, 0.0, 0);
+                (self.tip, self.stale, self.cfg.by_folder) = (matches!(go, Go::Shots).then_some(SHOTS), true, false);
+                self.search.clear();
+            }
+        }
+        self.tab_part();
+    }
+
     pub fn pin(&mut self, p: &Path) {
         let n = norm_path(p);
         match self.cfg.pins.iter().position(|x| norm(x) == n) {
@@ -156,9 +235,14 @@ impl App {
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 egui::ScrollArea::vertical().id_salt("menu-kiri").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).auto_shrink(false).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
+                    let on = self.tab == Tab::Home;
+                    let (r, resp) = row(ui, on, false);
+                    icon(ui, r, 12.0, fi::HOUSE, Color32::from_rgb(255, 149, 0), on);
+                    ui.painter().text(egui::pos2(r.left() + 48.0, r.center().y), egui::Align2::LEFT_CENTER, "Beranda", egui::FontId::proportional(14.5), if on { Color32::WHITE } else { ink() });
+                    if resp.clicked() { self.tab_home(); }
                     let home = self.tab == Tab::Files && self.inside.is_empty() && self.cat.is_none() && self.tip.is_none() && self.label.is_none();
                     let (r, resp) = row(ui, home, false);
-                    icon(ui, r, 12.0, fi::HOUSE, Color32::from_rgb(0, 122, 255), home);
+                    icon(ui, r, 12.0, fi::FILES, Color32::from_rgb(0, 122, 255), home);
                     ui.painter().text(egui::pos2(r.left() + 48.0, r.center().y), egui::Align2::LEFT_CENTER, "Semua file", egui::FontId::proportional(14.5), if home { Color32::WHITE } else { ink() });
                     if !home { tail(ui, r, human(self.all.1), false); }
                     if resp.clicked() {
@@ -178,7 +262,9 @@ impl App {
                         icon(ui, egui::Rect::from_min_size(r.min, egui::vec2(r.width(), 34.0)), 20.0, fi::DEVICE_MOBILE, Color32::from_rgb(52, 199, 89), on);
                         more::put(ui, ui.painter(), &*x.name, 14.5, if on { Color32::WHITE } else { ink() }, egui::pos2(r.left() + 48.0, r.top() + 8.0), r.width() - 60.0);
                         if let Some((free, all)) = room { space_bar(ui, r, r.left() + 48.0, free, all, on); }
-                        if resp.on_hover_text("Buka isi HP").clicked() { self.phone_open(x); }
+                        if resp.middle_clicked() { self.tab_new(None); self.phone_open(x.clone()); }
+                        resp.context_menu(|ui| if ui.button("Buka di tab baru").clicked() { self.tab_new(None); self.phone_open(x.clone()); ui.close_menu(); });
+                        if resp.on_hover_text("Buka isi HP di tab ini").clicked() { self.phone_open(x); }
                     }
                     for d in usb { self.branch(ui, ctx, &[d], None, &mut o); }
                     self.side_title(ui, ctx, "Folder", true);
@@ -218,7 +304,7 @@ impl App {
             let to = k as i32 + d;
             if to >= 0 && (to as usize) < self.cfg.pins.len() { self.cfg.pins.swap(k, to as usize); self.save(); }
         }
-        if let Some(p) = o.tab { self.tab = Tab::Files; self.tab_new(None); self.go_folder(ctx, vec![p]); }
+        if let Some(p) = o.tab { self.tab_new(None); self.go_folder(ctx, vec![p]); }
         if let Some(c) = o.go { self.go_folder(ctx, c); }
         if let Some(a) = o.act { self.apply(ctx, a); }
         if let Some(c) = o.twin {

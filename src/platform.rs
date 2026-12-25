@@ -264,8 +264,19 @@ mod imp {
         }
     }
 
-    pub fn phone_thumb(k: &crate::hp::Key, px: u32) -> Option<(usize, usize, Vec<u8>)> {
-        unsafe { picture_of(&item_of(k).ok()?.cast().ok()?, Look::Only, px) }
+    pub fn phone_thumb(x: &crate::hp::Thing, px: u32) -> Option<(usize, usize, Vec<u8>)> {
+        let ext = crate::rules::ext_of(&x.name).to_lowercase();
+        if let Some((w, h, _)) = wire_of(&x.key) {
+            let read = |at: u64, n: usize| crate::mtp::read(&*w, h, at, n).ok();
+            // Nama yang sudah berpindah penunjuk tidak boleh menampilkan gambar file lain.
+            if crate::mtp::is(&*w, h, &x.name) {
+                if let Some(t) = crate::mini::peek(&ext, x.size, &read).and_then(|p| super::small(p, px)) { return Some(t); }
+                if let Ok(b) = crate::mtp::Pipe::ask(&*w, 0x100A, &[h]) { if let Some(t) = super::small(crate::mini::Peek::Photo(b, 0), px) { return Some(t); } }
+            }
+            // Mengambil video utuh demi gambar kecil terlalu berat.
+            if crate::hp::kind(&x.name) == "Video" { return None; }
+        }
+        unsafe { picture_of(&item_of(&x.key).ok()?.cast().ok()?, Look::Only, px) }
     }
 
     unsafe fn picture_of(f: &IShellItemImageFactory, look: Look, px: u32) -> Option<(usize, usize, Vec<u8>)> {
@@ -645,11 +656,147 @@ mod imp {
             if n == 0 || r.is_err() { return Ok(()); }
         }
     }
+    /// Isi HP ditunjuk dengan alamatnya, misalnya "Penyimpanan bersama/DCIM/a.jpg", bukan dengan penunjuk Windows yang berganti-ganti.
+    /// Bentuknya: tanda, nomor HP (8 byte), alamat.
+    const SIGN: &[u8] = b"RPH1";
+    #[derive(Default)]
+    struct Atlas {
+        /// Nomor HP -> penunjuk Windows dan alamat perangkatnya
+        roots: std::collections::HashMap<u64, (crate::hp::Key, Option<String>)>,
+        /// Penunjuk Windows yang sudah diketahui
+        ids: std::collections::HashMap<(u64, String), crate::hp::Key>,
+        /// Penunjuk di HP; 0 = penyimpanan, bukan folder
+        handles: std::collections::HashMap<(u64, String), u32>,
+        /// Jumlah penyimpanan di tiap HP
+        stores: std::collections::HashMap<u64, usize>,
+    }
+    fn atlas() -> std::sync::MutexGuard<'static, Atlas> { static A: std::sync::OnceLock<std::sync::Mutex<Atlas>> = std::sync::OnceLock::new(); A.get_or_init(Default::default).lock().unwrap() }
+    fn number(k: &[u8]) -> u64 { u64::from_le_bytes(blake3::hash(k).as_bytes()[..8].try_into().unwrap()) }
+    /// Nomor HP dan alamatnya; alamat kosong berarti HP itu sendiri.
+    fn split(k: &crate::hp::Key) -> (u64, String) {
+        match k.strip_prefix(SIGN) { Some(r) if r.len() >= 8 => (u64::from_le_bytes(r[..8].try_into().unwrap()), String::from_utf8_lossy(&r[8..]).into_owned()), _ => (number(k), String::new()) }
+    }
+    fn sign(n: u64, at: &str) -> crate::hp::Key { std::sync::Arc::new([SIGN, &n.to_le_bytes(), at.as_bytes()].concat()) }
+    fn under(at: &str, name: &str) -> String { if at.is_empty() { name.into() } else { format!("{at}/{name}") } }
+    /// Isinya baru saja diubah: penunjuk lama di sekitar sini tidak dipakai lagi.
+    fn stir(k: &crate::hp::Key) {
+        let (n, at) = split(k);
+        let near = |p: &str| p == at || p.strip_prefix(at.as_str()).is_some_and(|r| r.starts_with('/'));
+        let mut a = atlas();
+        a.ids.retain(|x, _| x.0 != n || !near(&x.1));
+        a.handles.retain(|x, _| x.0 != n || !near(&x.1));
+    }
+
+    fn lost() -> windows::core::Error { windows::core::Error::from(windows::Win32::Foundation::ERROR_FILE_NOT_FOUND) }
+
     unsafe fn item_of(k: &crate::hp::Key) -> windows::core::Result<IShellItem> {
-        SHCreateItemFromIDList(k.as_ptr() as *const _)
+        let (n, at) = split(k);
+        if at.is_empty() {
+            let id = if k.starts_with(SIGN) { atlas().roots.get(&n).map(|r| r.0.clone()).ok_or_else(lost)? } else { k.clone() };
+            return SHCreateItemFromIDList(id.as_ptr() as *const _);
+        }
+        let known = atlas().ids.get(&(n, at.clone())).cloned();
+        if let Some(i) = known { return SHCreateItemFromIDList(i.as_ptr() as *const _); }
+        let (up, name) = at.rsplit_once('/').unwrap_or(("", &at));
+        let home = item_of(&sign(n, up))?;
+        // Coba langsung dengan namanya; tidak semua HP mendukung, jadi hasilnya dicek.
+        let w = wide(name.as_ref());
+        if let Ok(i) = SHCreateItemFromRelativeName::<_, _, _, IShellItem>(&home, PCWSTR(w.as_ptr()), None) {
+            if full_name(&i).as_deref() == Some(name) { if let Some(id) = key_of(&i) { atlas().ids.insert((n, at.clone()), id); return Ok(i); } }
+        }
+        let mut hit = None;
+        let mut seen = vec![];
+        walk(&home, &mut |i| {
+            if let (Some(x), Some(id)) = (full_name(&i), key_of(&i)) { if x == name { hit = Some(i); } seen.push(((n, under(up, &x)), id)); }
+            true
+        })?;
+        atlas().ids.extend(seen);
+        hit.ok_or_else(lost)
+    }
+    unsafe fn full_name(i: &IShellItem) -> Option<String> {
+        use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+        const FULL: PROPERTYKEY = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x41CF5AE0_F75A_4806_BD87_59C7D9248EB9), pid: 100 };
+        i.cast::<IShellItem2>().ok().and_then(|t| t.GetString(&FULL).ok()).and_then(|p| { let s = p.to_string().ok(); CoTaskMemFree(Some(p.0 as *const _)); s }).filter(|s| !s.is_empty()).or_else(|| said(i, SIGDN_NORMALDISPLAY))
+    }
+
+    /// Sambungan langsung ke HP dan penunjuk benda ini di sana. None = pakai cara Windows.
+    fn wire_of(k: &crate::hp::Key) -> Option<(std::sync::Arc<crate::wpd::Wire>, u32, String)> {
+        let (n, at) = split(k);
+        let path = atlas().roots.get(&n)?.1.clone()?;
+        let w = crate::wpd::wire(&path);
+        if at.is_empty() || !w.on() { return None; }
+        let find = || atlas().handles.get(&(n, at.clone())).copied();
+        if let Some(h) = find() { return Some((w, h, at)); }
+        let Some((up, _)) = at.rsplit_once('/') else { return Some((w, 0, at)) };
+        let (_, h, _) = wire_of(&sign(n, up))?;
+        // Beberapa gambar dari folder yang sama cukup satu yang mencari.
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        if find().is_none() { pull(&w, n, up, h, &|_| {}, &mut |x| under(up, &x.name) != at).ok()?; }
+        let h = find()?;
+        Some((w, h, at))
+    }
+    /// Isi satu folder langsung dari HP, dan catat penunjuknya.
+    fn pull(w: &crate::wpd::Wire, n: u64, at: &str, h: u32, total: &dyn Fn(usize), f: &mut dyn FnMut(crate::mtp::Item) -> bool) -> Result<(), String> {
+        let mut note = |x: crate::mtp::Item| { atlas().handles.insert((n, under(at, &x.name)), x.handle); f(x) };
+        if at.contains('/') { return crate::mtp::feed(w, h, total, &mut note); }
+        if !atlas().stores.contains_key(&n) { let _ = phone_list(&sign(n, "")); }
+        let only = atlas().stores.get(&n) == Some(&1);
+        for x in crate::mtp::top(w, at, only)? { if !note(x) { break; } }
+        Ok(())
+    }
+    /// Folder ini tidak berubah sejak dicatat? Jawabannya folder-folder di dalamnya.
+    pub fn phone_same(k: &crate::hp::Key, count: usize, known: &dyn Fn(&str, u64) -> bool) -> Option<Vec<crate::hp::Thing>> {
+        let (n, at) = split(k);
+        if !at.contains('/') { return None; }
+        let (w, h, _) = wire_of(k)?;
+        Some(crate::mtp::same(&*w, h, count, known)?.into_iter().map(|x| {
+            let p = under(&at, &x.name);
+            atlas().handles.insert((n, p.clone()), x.handle);
+            crate::hp::Thing { key: sign(n, &p), home: k.clone(), name: x.name, dir: true, size: 0, mtime: None }
+        }).collect())
+    }
+    /// Cara baca yang sedang dipakai, untuk Riwayat.
+    pub fn phone_way(k: &crate::hp::Key) -> String {
+        let p: Option<String> = atlas().roots.get(&split(k).0).and_then(|r| r.1.clone());
+        let Some(p) = p else { return "cara biasa".into() };
+        let (ok, why) = crate::wpd::wire(&p).news();
+        match (ok, why.is_empty()) { (true, true) => "jalur cepat".into(), (true, _) => format!("jalur cepat, catatan: {why}"), (_, true) => "cara biasa".into(), _ => format!("cara biasa, karena {why}") }
+    }
+    /// Ambil satu file untuk dilihat. Isinya mengalir langsung, jadi kemajuannya kelihatan.
+    pub fn phone_fetch(x: &crate::hp::Thing, to: &Path, stop: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+        let quick = || -> Option<()> {
+            use std::io::Write;
+            if x.size == 0 { return None; }
+            let (w, h, _) = wire_of(&x.key)?;
+            if !crate::mtp::is(&*w, h, &x.name) { return None; }
+            let p = to.join(&x.name);
+            let mut o = std::fs::File::create_new(&p).ok()?;
+            let mut at = 0;
+            while at < x.size {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) { break; }
+                match crate::mtp::read(&*w, h, at, (x.size - at).min(1 << 20) as usize) { Ok(b) if o.write_all(&b).is_ok() => at += b.len() as u64, _ => break }
+            }
+            drop(o);
+            if at == x.size { return Some(()); }
+            let _ = std::fs::remove_file(p);
+            None
+        };
+        if quick().is_some() { return Ok(()); }
+        if stop.load(std::sync::atomic::Ordering::Relaxed) { return Err("Dibatalkan".into()); }
+        phone_copy(x, to)
     }
 
     pub fn phones() -> Vec<crate::hp::Thing> {
+        crate::wpd::reset();
+        let v = phones_now();
+        let mut a = atlas();
+        *a = Atlas::default();
+        for x in &v { a.roots.insert(number(&x.key), (x.key.clone(), unsafe { SHCreateItemFromIDList::<IShellItem>(x.key.as_ptr() as *const _).ok().and_then(|i| said(&i, SIGDN_DESKTOPABSOLUTEPARSING)) }.and_then(|p| p.find("\\\\?\\").map(|i| p[i..].to_string())))); }
+        v
+    }
+
+    fn phones_now() -> Vec<crate::hp::Thing> {
         unsafe {
             // Uji tanpa HP: satu folder biasa dianggap sebagai HP.
             if let Some(d) = std::env::var_os("RAPIIN_HP") {
@@ -667,7 +814,29 @@ mod imp {
         Ok(v)
     }
     pub fn phone_walk(k: &crate::hp::Key, f: &mut dyn FnMut(crate::hp::Thing) -> bool) -> Result<(), String> {
-        unsafe { item_of(k).and_then(|i| walk(&i, &mut |x| thing(&x, k).is_none_or(&mut *f))).map_err(|_| "Pastikan kabelnya terpasang dan HP tidak terkunci, lalu klik tombol baca ulang di kanan atas.".to_string()) }
+        let (n, at) = split(k);
+        // Yang sudah terkirim sebelum jalur cepatnya putus tidak dikirim dua kali.
+        let mut sent = std::collections::HashSet::new();
+        if let Some((w, h, _)) = (!at.is_empty()).then(|| if at.contains('/') { wire_of(k) } else { let p = atlas().roots.get(&n)?.1.clone()?; Some((crate::wpd::wire(&p), 0, at.clone())) }).flatten().filter(|w| w.0.on()) {
+            let mut give = |x: crate::mtp::Item| {
+                let y = f(crate::hp::Thing { key: sign(n, &under(&at, &x.name)), home: k.clone(), name: x.name.clone(), dir: x.dir, size: x.size, mtime: x.mtime });
+                sent.insert(x.name);
+                y
+            };
+            if pull(&w, n, &at, h, &|c| crate::hp::TOTAL.store(c, std::sync::atomic::Ordering::Relaxed), &mut give).is_ok() { return Ok(()); }
+        }
+        // Cara biasa lewat Windows, kalau HP-nya tidak menerima jalur cepat.
+        let mut count = 0;
+        unsafe { item_of(k).and_then(|i| walk(&i, &mut |x| {
+            let Some(mut t) = thing(&x, k) else { return true };
+            let p = under(&at, &t.name);
+            let id = std::mem::replace(&mut t.key, sign(n, &p));
+            atlas().ids.insert((n, p), id);
+            count += t.dir as usize;
+            if sent.contains(&t.name) { true } else { f(t) }
+        })).map_err(|_| "Pastikan kabelnya terpasang dan HP tidak terkunci, lalu klik tombol baca ulang di kanan atas.".to_string())?; }
+        if at.is_empty() { atlas().stores.insert(n, count); }
+        Ok(())
     }
 
     /// Menyalin satu file atau folder dari HP. Nama yang sudah ada tidak ditimpa.
@@ -712,11 +881,15 @@ mod imp {
 
     /// Permanen: HP tidak punya Recycle Bin.
     pub fn phone_drop(x: &crate::hp::Thing) -> Result<(), String> {
-        phone_do(|op| unsafe { op.DeleteItem(&item_of(&x.key)?, None) })
+        let r = phone_do(|op| unsafe { op.DeleteItem(&item_of(&x.key)?, None) });
+        stir(&x.key);
+        r
     }
     pub fn phone_name(x: &crate::hp::Thing, n: &str) -> Result<(), String> {
         let w = wide(n.as_ref());
-        phone_do(|op| unsafe { op.RenameItem(&item_of(&x.key)?, PCWSTR(w.as_ptr()), None) })
+        let r = phone_do(|op| unsafe { op.RenameItem(&item_of(&x.key)?, PCWSTR(w.as_ptr()), None) });
+        stir(&x.key);
+        r
     }
     pub fn phone_make(k: &crate::hp::Key, n: &str) -> Result<(), String> {
         let w = wide(n.as_ref());
@@ -1029,14 +1202,32 @@ mod imp {
     pub fn phones() -> Vec<crate::hp::Thing> { std::env::var_os("RAPIIN_HP").and_then(|p| fake(Path::new(&p))).into_iter().collect() }
     fn real(k: &crate::hp::Key) -> PathBuf { PathBuf::from(String::from_utf8_lossy(k).into_owned()) }
     pub fn phone_list(k: &crate::hp::Key) -> Result<Vec<crate::hp::Thing>, String> { Ok(std::fs::read_dir(real(k)).map_err(|e| e.to_string())?.flatten().filter_map(|e| fake(&e.path())).collect()) }
-    pub fn phone_walk(k: &crate::hp::Key, f: &mut dyn FnMut(crate::hp::Thing) -> bool) -> Result<(), String> { for x in phone_list(k)? { if !f(x) { break; } } Ok(()) }
+    pub fn phone_walk(k: &crate::hp::Key, f: &mut dyn FnMut(crate::hp::Thing) -> bool) -> Result<(), String> {
+        // Tiruan HP yang lambat: RAPIIN_LAMBAT = mikrodetik per file.
+        let slow = std::env::var("RAPIIN_LAMBAT").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
+        let v = phone_list(k)?;
+        crate::hp::TOTAL.store(v.len(), std::sync::atomic::Ordering::Relaxed);
+        for x in v { if slow > 0 { std::thread::sleep(std::time::Duration::from_micros(slow)); } if !f(x) { break; } }
+        Ok(())
+    }
     pub fn phone_copy(x: &crate::hp::Thing, to: &Path) -> Result<(), String> { crate::shift::copy_any(&real(&x.key), to, &std::sync::atomic::AtomicBool::new(false)).map(|_| ()) }
     pub fn phone_put(p: &Path, k: &crate::hp::Key) -> Result<(), String> { crate::shift::copy_any(p, &real(k), &std::sync::atomic::AtomicBool::new(false)).map(|_| ()) }
     pub fn phone_space(_: &crate::hp::Key) -> Option<(u64, u64)> { Some((113 << 30, 478 << 30)) }
     pub fn phone_drop(x: &crate::hp::Thing) -> Result<(), String> { let p = real(&x.key); if x.dir { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) }.map_err(|e| e.to_string()) }
     pub fn phone_name(x: &crate::hp::Thing, n: &str) -> Result<(), String> { let p = real(&x.key); std::fs::rename(&p, p.with_file_name(n)).map_err(|e| e.to_string()) }
     pub fn phone_make(k: &crate::hp::Key, n: &str) -> Result<(), String> { std::fs::create_dir(real(k).join(n)).map_err(|e| e.to_string()) }
-    pub fn phone_thumb(k: &crate::hp::Key, px: u32) -> Option<(usize, usize, Vec<u8>)> { crate::thumbs::photo(&real(k), px) }
+    pub fn phone_thumb(x: &crate::hp::Thing, px: u32) -> Option<(usize, usize, Vec<u8>)> {
+        use std::io::{Read, Seek, SeekFrom};
+        let read = |at: u64, n: usize| { let mut f = std::fs::File::open(real(&x.key)).ok()?; f.seek(SeekFrom::Start(at)).ok()?; let mut v = vec![]; f.take(n as u64).read_to_end(&mut v).ok()?; Some(v) };
+        crate::mini::peek(crate::rules::ext_of(&x.name.to_lowercase()), x.size, &read).and_then(|p| super::small(p, px))
+    }
+    pub fn phone_same(k: &crate::hp::Key, count: usize, known: &dyn Fn(&str, u64) -> bool) -> Option<Vec<crate::hp::Thing>> {
+        let v = phone_list(k).ok()?;
+        if v.len() != count || v.iter().any(|x| !x.dir && !x.name.starts_with('.') && !known(&x.name, x.size)) { return None; }
+        Some(v.into_iter().filter(|x| x.dir).collect())
+    }
+    pub fn phone_way(_: &crate::hp::Key) -> String { "tiruan".into() }
+    pub fn phone_fetch(x: &crate::hp::Thing, to: &Path, _: &std::sync::atomic::AtomicBool) -> Result<(), String> { phone_copy(x, to) }
     pub fn hidden(e: &std::fs::DirEntry) -> bool { e.file_name().to_string_lossy().starts_with('.') }
     pub fn cpu_name() -> String { "Prosesor".into() }
     pub fn cpu_times() -> (u64, u64) {
@@ -1051,6 +1242,22 @@ mod imp {
     pub fn drives() -> Vec<PathBuf> { std::env::var("RAPIIN_DRIVE").map(|d| vec![d.into()]).unwrap_or_default() }
     pub fn install() -> Result<PathBuf, String> { Err("Hanya untuk Windows".into()) }
     pub fn uninstall() {}
+}
+
+/// Potongan file jadi gambar kecil siap tampil.
+fn small(p: crate::mini::Peek, px: u32) -> Option<(usize, usize, Vec<u8>)> {
+    use crate::mini::{finish, Peek};
+    match p {
+        Peek::Photo(b, turn) => Some(finish(image::load_from_memory(&b).ok()?, turn, px)),
+        Peek::Film(b, turn) => {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let f = std::env::temp_dir().join(format!("rapiin-mini-{}-{}.mp4", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+            std::fs::write(&f, b).ok()?;
+            let i = crate::player::frame(&f, px);
+            let _ = std::fs::remove_file(&f);
+            Some(finish(i?, turn, px))
+        }
+    }
 }
 
 /// Sekali per pembukaan, di belakang layar.

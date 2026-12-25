@@ -91,7 +91,7 @@ pub fn watch() {
             let t = SINCE.load(Ordering::Relaxed);
             if t == 0 || t == noted || clock().saturating_sub(t) < 5 { continue; }
             noted = t;
-            let page = [Tab::Files, Tab::Tips, Tab::Bin, Tab::Projects, Tab::Apps, Tab::Health, Tab::Dups, Tab::Cats, Tab::Rules, Tab::History, Tab::Map, Tab::Phone]
+            let page = [Tab::Files, Tab::Tips, Tab::Bin, Tab::Projects, Tab::Apps, Tab::Health, Tab::Dups, Tab::Cats, Tab::Rules, Tab::History, Tab::Map, Tab::Phone, Tab::Home]
                 .into_iter().find(|p| *p as usize == PAGE.load(Ordering::Relaxed)).map_or("?", title);
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(cfg_dir().join("macet.txt")) {
@@ -849,7 +849,8 @@ impl App {
         } else if go {
             let d = t.go.take();
             self.more.toast = None;
-            if let Some(d) = d { self.go_folder(ctx, vec![d]); }
+            // Tab HP atau Beranda tidak diganti, foldernya dibuka di tab baru.
+            if let Some(d) = d { if self.special() { self.tab_new(None); } self.go_folder(ctx, vec![d]); }
         } else if close || t.left <= 0.0 { self.more.toast = None; ctx.request_repaint(); } else { ctx.request_repaint_after(std::time::Duration::from_millis(200)); }
     }
 
@@ -871,7 +872,7 @@ impl App {
             1 => { self.cfg.in_use_folders.insert(norm_path(&p)); self.changed(); }
             4 => if let Some((z, only)) = self.more.unpack.take() { self.unpack(ctx, z, only, Some(p)); },
             5 => if !self.cfg.pins.iter().any(|x| norm(x) == norm_path(&p)) { self.pin(&p); },
-            6 => { let (v, away) = std::mem::take(&mut self.more.phone.bag); self.phone_take(v, p, away) },
+            6 => { let (v, away) = std::mem::take(&mut self.more.phone.bag); let src = self.more.phone.from.clone(); self.phone_take(v, p, away, src) },
             _ => { let v = std::mem::take(&mut self.more.bag); self.shift(ctx, v.into_iter().map(|f| (f, p.clone())).collect(), what == 2); }
         }
     }

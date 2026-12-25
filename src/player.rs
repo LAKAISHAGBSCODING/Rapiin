@@ -21,6 +21,8 @@ pub fn wait_free(p: &Path) {
     }
 }
 
+pub use imp::frame;
+
 pub fn plays(ext: &str) -> bool {
     VIDEO.contains(&ext) || AUDIO.contains(&ext)
 }
@@ -177,6 +179,82 @@ mod imp {
 
     fn say(e: windows::core::Error) -> String {
         format!("Pemutarnya gagal dimulai ({:08X}).", e.code().0)
+    }
+
+    /// Satu gambar dari video pendek, sudah dikecilkan. Dipakai untuk gambar kecil.
+    pub fn frame(path: &Path, px: u32) -> Option<image::DynamicImage> {
+        let r = unsafe { frame_try(path, px) };
+        #[cfg(test)]
+        if let Err(e) = &r { println!("frame: {e}"); }
+        r.ok()
+    }
+    unsafe fn frame_try(path: &Path, px: u32) -> Res<image::DynamicImage> {
+        {
+            let plat = w!("mfplat.dll");
+            let up: unsafe extern "system" fn(u32, u32) -> HRESULT = load(plat, s!("MFStartup"))?;
+            let attrs: unsafe extern "system" fn(*mut Option<IMFAttributes>, u32) -> HRESULT = load(plat, s!("MFCreateAttributes"))?;
+            let kind: unsafe extern "system" fn(*mut Option<IMFMediaType>) -> HRESULT = load(plat, s!("MFCreateMediaType"))?;
+            let reader: unsafe extern "system" fn(PCWSTR, Option<IMFAttributes>, *mut Option<IMFSourceReader>) -> HRESULT = load(w!("mfreadwrite.dll"), s!("MFCreateSourceReaderFromURL"))?;
+            static UP: std::sync::OnceLock<HRESULT> = std::sync::OnceLock::new();
+            UP.get_or_init(|| up(MF_VERSION, 0)).ok().map_err(|e| format!("langkah 1: {e:?}"))?;
+            let (mut a, mut r, mut t) = (None, None, None);
+            attrs(&mut a, 1).ok().map_err(|e| format!("langkah 2: {e:?}"))?;
+            let a = a.ok_or("a")?;
+            a.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1).map_err(|e| format!("langkah 5: {e:?}"))?;
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            reader(PCWSTR(wide.as_ptr()), Some(a), &mut r).ok().map_err(|e| format!("langkah 3: {e:?}"))?;
+            let r = r.ok_or("r")?;
+            let film = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+            kind(&mut t).ok().map_err(|e| format!("langkah 4: {e:?}"))?;
+            let t = t.ok_or("t")?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| format!("langkah 6: {e:?}"))?;
+            // RGB paling gampang; NV12 untuk pemecah video yang tidak bisa mengubahnya.
+            let mut plain = true;
+            let mut bad = String::new();
+            for (k, way) in [MFVideoFormat_RGB32, MFVideoFormat_NV12].iter().enumerate() {
+                let ok = t.SetGUID(&MF_MT_SUBTYPE, way).and_then(|_| r.SetCurrentMediaType(film, None, &t));
+                match ok { Ok(()) => { plain = k == 0; bad.clear(); break; } Err(e) => bad = format!("format: {e:?}") }
+            }
+            if !bad.is_empty() { return Err(bad); }
+            let size = r.GetCurrentMediaType(film).map_err(|e| format!("langkah 9: {e:?}"))?.GetUINT64(&MF_MT_FRAME_SIZE).map_err(|e| format!("langkah 10: {e:?}"))?;
+            let (w, h) = ((size >> 32) as usize, size as u32 as usize);
+            if w < 2 || h < 2 || w > 8192 || h > 8192 { return Err(format!("ukuran {w}x{h}")); }
+            for _ in 0..12 {
+                let (mut flags, mut got) = (0u32, None);
+                r.ReadSample(film, 0, None, Some(&mut flags), None, Some(&mut got)).map_err(|e| format!("langkah 11: {e:?}"))?;
+                if let Some(x) = got {
+                    let b: IMFMediaBuffer = x.ConvertToContiguousBuffer().map_err(|e| format!("langkah 12: {e:?}"))?;
+                    let (mut p, mut n) = (std::ptr::null_mut(), 0u32);
+                    b.Lock(&mut p, None, Some(&mut n)).map_err(|e| format!("langkah 13: {e:?}"))?;
+                    let v = std::slice::from_raw_parts(p, n as usize);
+                    // Baris bisa punya sisa di ujungnya; tinggi yang dipakai pemecah video bisa dibulatkan.
+                    let wide = r.GetCurrentMediaType(film).ok().and_then(|t| t.GetUINT32(&MF_MT_DEFAULT_STRIDE).ok()).map_or(0, |s| s as i32);
+                    let unit = if plain { 4 } else { 1 };
+                    let stride = (wide.unsigned_abs() as usize).max(w * unit);
+                    let (k, down) = ((w.max(h) as f32 / px as f32).max(1.0), wide < 0);
+                    let (tw, th) = (((w as f32 / k) as u32).max(1), ((h as f32 / k) as u32).max(1));
+                    // Pada NV12, warna ada setelah semua baris terang.
+                    let rows = if plain { h } else { (v.len() * 2 / 3 / stride).max(h) };
+                    let ok = v.len() >= if plain { stride * h } else { stride * rows + stride * (h / 2) };
+                    let i = image::RgbImage::from_fn(tw, th, |x, y| {
+                        if !ok { return image::Rgb([0; 3]); }
+                        let (x, mut y) = ((((x as f32 + 0.5) * k) as usize).min(w - 1), (((y as f32 + 0.5) * k) as usize).min(h - 1));
+                        if plain {
+                            if down { y = h - 1 - y; }
+                            let c = &v[y * stride + x * 4..];
+                            return image::Rgb([c[2], c[1], c[0]]);
+                        }
+                        let c = stride * rows + (y / 2).min(h / 2 - 1) * stride + (x / 2 * 2).min(stride - 2);
+                        let (l, u, v) = ((v[y * stride + x] as f32 - 16.0) * 1.164, v[c] as f32 - 128.0, v[c + 1] as f32 - 128.0);
+                        image::Rgb([l + 1.793 * v, l - 0.213 * u - 0.533 * v, l + 2.112 * u].map(|x| x.clamp(0.0, 255.0) as u8))
+                    });
+                    let _ = b.Unlock();
+                    return if ok { Ok(i.into()) } else { Err("isi gambar kurang".into()) };
+                }
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 { return Err("habis tanpa gambar".into()); }
+            }
+            Err("tidak ada gambar".into())
+        }
     }
 
     /// Satu pemutar dalam satu waktu: yang lama ditutup sampai tuntas dulu, baru yang baru mulai.
@@ -378,6 +456,13 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::*;
+    pub fn frame(p: &Path, _: u32) -> Option<image::DynamicImage> {
+        let o = p.with_extension("png");
+        std::process::Command::new("ffmpeg").args(["-v", "error", "-y", "-i"]).arg(p).args(["-frames:v", "1"]).arg(&o).status().ok()?;
+        let i = image::open(&o).ok();
+        let _ = std::fs::remove_file(o);
+        i
+    }
     pub fn run(_: &Path, _: f64, st: &Mutex<State>, rx: std::sync::mpsc::Receiver<Cmd>, _: Sender<Cmd>, ctx: &Context) -> Result<(), String> {
         { let mut g = st.lock().unwrap(); (g.ready, g.playing, g.dur) = (true, true, 83.0); }
         loop {

@@ -11,6 +11,7 @@ fn next_id() -> u64 {
 }
 
 fn label(t: &SavedTab) -> (&'static str, String) {
+    if t.home { return (ic::HOUSE, "Beranda".into()); }
     if let Some(n) = &t.phone { return (ic::DEVICE_MOBILE, n.clone()); }
     if !t.search.trim().is_empty() { return (ic::MAGNIFYING_GLASS, t.search.trim().to_string()); }
     if let Some(p) = t.inside.last() {
@@ -26,7 +27,7 @@ fn label(t: &SavedTab) -> (&'static str, String) {
 impl App {
     fn tab_now(&self) -> SavedTab {
         SavedTab {
-            phone: None,
+            phone: None, home: false,
             inside: self.inside.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
             cat: self.cat.clone(), search: self.search.clone(),
             view: self.cfg.view, sort: SORTS.iter().position(|s| (s.0, s.1) == self.sort).unwrap_or(self.cfg.sort as usize) as u8,
@@ -37,9 +38,9 @@ impl App {
     }
 
     /// Tab kosong yang belum dipasang.
-    pub fn tab_blank(&self, phone: Option<String>) -> SavedTab {
+    pub fn tab_blank(&self) -> SavedTab {
         let now = self.tab_now();
-        SavedTab { id: next_id(), phone, view: now.view, sort: now.sort, by_folder: now.by_folder, flat: now.flat, ..Default::default() }
+        SavedTab { id: next_id(), home: true, view: now.view, sort: now.sort, by_folder: now.by_folder, flat: now.flat, ..Default::default() }
     }
 
     pub fn tab_use(&mut self, k: usize) {
@@ -47,10 +48,15 @@ impl App {
         if let Some(o) = self.mate() { return if o == k { self.flip() } else { self.stage(k, o) }; }
         self.cfg.tab_on = k;
         let t = self.cfg.tabs[k].clone();
-        // Tab HP punya isinya sendiri; keadaan tab laptop tidak disentuh.
-        if let Some(n) = &t.phone { self.tab = Tab::Phone; return self.phone_show(n); }
-        if self.tab == Tab::Phone { self.tab = Tab::Files; }
         self.tab_fill(&t);
+        self.tab_page();
+    }
+
+    /// Halaman yang sesuai dengan isi tab ini.
+    pub fn tab_page(&mut self) {
+        let t = &self.cfg.tabs[self.cfg.tab_on];
+        self.tab = if t.home { Tab::Home } else if t.phone.is_some() { Tab::Phone } else { Tab::Files };
+        self.phone_sit();
     }
 
     /// Muat keadaan tab laptop ini.
@@ -82,44 +88,49 @@ impl App {
     /// Catat keadaan tab yang sedang terbuka.
     pub fn tab_keep(&mut self) {
         let (k, t) = (self.cfg.tab_on, self.tab_now());
-        if self.on_phone_tab() { return; }
+        if self.special() { return; }
         if let Some(x) = self.cfg.tabs.get_mut(k) { if *x != t { *x = t; } }
     }
 
-    pub fn on_phone_tab(&self) -> bool { self.cfg.tabs.get(self.cfg.tab_on).is_some_and(|t| t.phone.is_some()) }
+    /// Tab ini Beranda atau HP, bukan folder laptop.
+    pub fn special(&self) -> bool { self.cfg.tabs.get(self.cfg.tab_on).is_some_and(|t| t.home || t.phone.is_some()) }
 
-    /// Membuka folder laptop selagi di tab HP: isinya ditaruh di tab laptop, tab HP tetap ada.
+    /// Folder laptop dibuka dari Beranda atau tab HP: tab itu sendiri yang berganti isi, seperti di pengelola file biasa.
     pub fn tab_part(&mut self) {
-        if self.tab != Tab::Files || !self.on_phone_tab() { return; }
-        // Sedang berdampingan dengan tab laptop: keadaannya sudah di tangan, tinggal berpindah.
-        if self.mate().is_some() { return self.flip(); }
-        let now = self.tab_now();
-        let k = match (0..self.cfg.tab_on).rev().chain(self.cfg.tab_on..self.cfg.tabs.len()).find(|&k| self.cfg.tabs[k].phone.is_none()) {
-            Some(k) => k,
-            None => { self.cfg.tabs.insert(0, SavedTab { id: next_id(), ..Default::default() }); 0 }
-        };
-        self.cfg.tabs[k] = SavedTab { id: self.cfg.tabs[k].id, ..now };
-        self.cfg.tab_on = k;
+        if self.tab != Tab::Files || !self.special() { return; }
+        let id = self.tab_id();
+        self.phone_leave(id);
+        let t = &mut self.cfg.tabs[self.cfg.tab_on];
+        (t.phone, t.home) = (None, false);
+        self.tab_keep();
     }
 
-    /// Tab milik HP ini: dibuka kalau sudah ada, dibuat di sebelah tab sekarang kalau belum.
+    /// HP dibuka di tab yang sedang dipakai.
     pub fn tab_phone(&mut self, name: &str) {
         self.tab_part();
-        self.tab_keep();
-        let k = match self.cfg.tabs.iter().position(|t| t.phone.as_deref() == Some(name)) {
-            Some(k) => k,
-            None => { let k = (self.cfg.tab_on + 1).min(self.cfg.tabs.len()); self.cfg.tabs.insert(k, SavedTab { id: next_id(), phone: Some(name.into()), ..Default::default() }); k }
-        };
-        self.tab_use(k);
+        let t = &self.cfg.tabs[self.cfg.tab_on];
+        if t.phone.as_deref() != Some(name) {
+            let id = t.id;
+            self.phone_leave(id);
+            let t = SavedTab { phone: Some(name.into()), home: false, ..self.tab_blank() };
+            self.cfg.tabs[self.cfg.tab_on] = SavedTab { id, ..t };
+        }
+        self.tab_page();
     }
 
-    /// HP dicabut: tabnya ikut hilang.
+    /// Kembali ke Beranda di tab yang sama.
+    pub fn tab_home(&mut self) {
+        self.tab_part();
+        let id = self.tab_id();
+        self.phone_leave(id);
+        self.cfg.tabs[self.cfg.tab_on] = SavedTab { id, ..self.tab_blank() };
+        self.tab_page();
+    }
+
+    /// HP dicabut: tabnya jadi Beranda, susunan tab tidak berubah.
     pub fn tab_unplug(&mut self, name: &str) {
-        let Some(k) = self.cfg.tabs.iter().position(|t| t.phone.as_deref() == Some(name)) else { return };
-        if self.cfg.tabs.len() == 1 { self.cfg.tabs.push(SavedTab { id: next_id(), ..Default::default() }); }
-        let seen = self.tab;
-        self.tab_close(k);
-        if !matches!(seen, Tab::Phone) { self.tab = seen; }
+        for t in self.cfg.tabs.iter_mut().filter(|t| t.phone.as_deref() == Some(name)) { (t.phone, t.home) = (None, true); }
+        if self.tab == Tab::Phone { self.tab_page(); }
     }
 
     pub fn tab_id(&self) -> u64 {
@@ -134,7 +145,7 @@ impl App {
         }
         self.tab_keep();
         let now = self.tab_now();
-        let mut t = SavedTab { id: next_id(), view: now.view, sort: now.sort, by_folder: now.by_folder, flat: now.flat, ..Default::default() };
+        let mut t = self.tab_blank();
         if let Some(p) = at {
             // Folder dari daftar yang sedang disaring: saringannya ikut, supaya isinya sama dengan yang diklik.
             t = SavedTab { id: t.id, search: String::new(), ..now };
@@ -150,15 +161,15 @@ impl App {
         if self.cfg.tabs.len() < 2 { return; }
         self.tab_keep();
         // Salah satu panel ditutup: yang tersisa tampil penuh.
-        if self.more.pair.is_some() { if k == self.cfg.tab_on { self.flip(); } if self.mate() == Some(k) || self.mate().is_none() { self.more.pair = None; let on = self.cfg.tab_on; self.tab_use(on); } }
+        if self.more.pair.is_some() { if k == self.cfg.tab_on { self.flip(); } if self.mate() == Some(k) || self.mate().is_none() { self.more.pair = None; } }
         let gone = self.cfg.tabs.remove(k);
-        if gone.phone.is_some() { self.phone_rest(); }
+        self.phone_leave(gone.id);
         let on = self.cfg.tab_on;
         if k == on { self.tab_use(k.min(self.cfg.tabs.len() - 1)); } else if k < on { self.cfg.tab_on -= 1; }
         self.save();
     }
 
-    fn tab_go(&mut self, k: usize) {
+    pub fn tab_go(&mut self, k: usize) {
         if k == self.cfg.tab_on { return; }
         self.tab_keep();
         self.tab_use(k);
@@ -167,7 +178,7 @@ impl App {
 
     pub fn tab_keys(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
-        if !matches!(self.tab, Tab::Files | Tab::Phone) || self.deleting || self.confirm.is_some() || self.report.is_some() || self.more.busy_window() { return; }
+        if !matches!(self.tab, Tab::Files | Tab::Phone | Tab::Home) || self.deleting || self.confirm.is_some() || self.report.is_some() || self.more.busy_window() { return; }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Backslash)) { self.pair_toggle(); }
         let n = self.cfg.tabs.len();
         let (new, close, back, next, find) = ctx.input_mut(|i| (
@@ -182,6 +193,7 @@ impl App {
     }
 
     pub fn tab_bar(&mut self, ui: &mut Ui) {
+        self.tab_part();
         self.tab_keep();
         let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::hover());
         drag_area(ui, bar, "seret-tab");
@@ -198,7 +210,8 @@ impl App {
             let over = resp.hovered() || ui.rect_contains_pointer(r);
             let p = ui.painter();
             if on || mate == Some(k) { p.rect_filled(r, 10.0, card_bg()); } else if over { p.rect_filled(r, 10.0, fill()); }
-            let (icon, name) = label(t);
+            let (icon, mut name) = label(t);
+            if t.phone.is_some() { if let Some(n) = self.more.phone.place(t.id) { name = n.into(); } }
             let c = if on { ink() } else { muted() };
             p.text(egui::pos2(r.left() + 18.0, r.center().y), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(15.0), if on { accent() } else { c });
             let x = n > 1 && (on || over) && w > 70.0;
@@ -214,7 +227,7 @@ impl App {
             if resp.middle_clicked() { close = Some(k); }
             resp.on_hover_text(t.inside.last().cloned().unwrap_or(name)).context_menu(|ui| {
                 if !on && mate != Some(k) && ui.button("Tampilkan berdampingan").clicked() { side = Some(k); ui.close_menu(); }
-                if t.phone.is_none() && ui.button("Duplikat tab").clicked() { copy = Some(k); ui.close_menu(); }
+                if ui.button("Duplikat tab").clicked() { copy = Some(k); ui.close_menu(); }
                 if ui.add_enabled(n > 1, Button::new("Tutup tab")).clicked() { close = Some(k); ui.close_menu(); }
                 if ui.add_enabled(n > 1, Button::new("Tutup tab lainnya")).clicked() { only = Some(k); ui.close_menu(); }
             });
@@ -242,8 +255,9 @@ impl App {
             self.more.pair = None;
             self.tab_go(k);
             let t = self.cfg.tabs[k].clone();
-            (self.cfg.tabs, self.cfg.tab_on) = (vec![t], 0);
-            self.phone_rest();
+            let old = std::mem::replace(&mut self.cfg.tabs, vec![t]);
+            self.cfg.tab_on = 0;
+            for (i, t) in old.iter().enumerate() { if i != k { self.phone_leave(t.id); } }
             self.save();
         } else if let Some(k) = close { self.tab_close(k) } else if new { self.tab_new(None) } else if let Some(k) = go { self.tab_go(k) }
     }
