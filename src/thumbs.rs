@@ -65,7 +65,15 @@ impl Thumbs {
                                 g.active.insert(w.key.clone());
                                 break w;
                             }
-                            g = s.1.wait(g).unwrap();
+                            let (h, t) = s.1.wait_timeout(g, std::time::Duration::from_millis(250)).unwrap();
+                            g = h;
+                            if t.timed_out() {
+                                // Thread ini punya jendela tersembunyi milik Windows; kalau diam saja,
+                                // aplikasi lain dan jendela Rapiin bisa ikut menunggu.
+                                drop(g);
+                                crate::platform::pump();
+                                g = s.0.lock().unwrap();
+                            }
                         }
                     };
                     let img = crate::platform::thumbnail(&w.path, if w.icon_only { Look::Icon } else { Look::Any }, w.px)
@@ -90,7 +98,7 @@ impl Thumbs {
 
     /// Untuk pratinjau: sedikit gambar, tapi besar.
     pub fn large(ctx: &Context) -> Self {
-        Thumbs { px: 1024, keep: 3, ..Self::new(ctx) }
+        Thumbs { px: 1920, keep: 3, ..Self::new(ctx) }
     }
 
     pub fn loaded(&self, e: &crate::scan::Entry) -> bool {

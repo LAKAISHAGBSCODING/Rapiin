@@ -104,6 +104,15 @@ pub fn classify(e: &mut Entry, cfg: &Config, sys: &SysPaths) {
     e.cat = intern(&category_of(&n, cfg));
 }
 
+/// Untuk banyak file sekaligus, dibagi ke beberapa inti prosesor.
+pub fn classify_all(v: &mut [Entry], cfg: &Config, sys: &SysPaths) {
+    let n = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8);
+    let size = v.len().div_ceil(n).max(2000);
+    std::thread::scope(|s| for part in v.chunks_mut(size) {
+        s.spawn(move || part.iter_mut().for_each(|e| classify(e, cfg, sys)));
+    });
+}
+
 fn skip_dir(p: &Path, sys: &SysPaths) -> bool {
     let name = p.file_name().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
     name == "node_modules" || (name.len() > 1 && name.starts_with('.')) || system_dir(&norm_path(p), sys).is_some()

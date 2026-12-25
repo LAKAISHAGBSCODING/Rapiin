@@ -6,6 +6,14 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, PartialEq)]
 pub enum Look { Any, Icon, Only }
 
+/// Pekerjaan yang bisa lama dikerjakan di belakang supaya tampilan tidak ikut berhenti.
+fn aside(f: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || {
+        let _com = imp::Com::new();
+        f();
+    });
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
@@ -201,14 +209,33 @@ mod imp {
         }
     }
 
-    pub fn open(p: &Path) {
-        let w = wide(p.as_os_str());
+    static OWNER: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    /// Jendela utama, supaya dialog Windows selalu muncul di depannya.
+    fn owner() -> HWND {
+        HWND(OWNER.load(std::sync::atomic::Ordering::Relaxed) as *mut _)
+    }
+
+    /// Jawab pesan yang masuk ke thread ini.
+    pub fn pump() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let mut m = MSG::default();
         unsafe {
-            ShellExecuteW(HWND::default(), windows::core::w!("open"), PCWSTR(w.as_ptr()), None, None, SW_SHOWNORMAL);
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
         }
     }
+
+    pub fn open(p: &Path) {
+        let w = wide(p.as_os_str());
+        super::aside(move || unsafe {
+            ShellExecuteW(HWND::default(), windows::core::w!("open"), PCWSTR(w.as_ptr()), None, None, SW_SHOWNORMAL);
+        });
+    }
     pub fn reveal(p: &Path) {
-        let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", p.display())).spawn();
+        let a = format!("/select,\"{}\"", p.display());
+        super::aside(move || { let _ = std::process::Command::new("explorer.exe").raw_arg(a).spawn(); });
     }
     pub fn open_recycle_bin() {
         let _ = std::process::Command::new("explorer.exe").arg("shell:RecycleBinFolder").spawn();
@@ -346,6 +373,20 @@ mod imp {
         unsafe { MessageBoxW(HWND::default(), PCWSTR(w.as_ptr()), windows::core::w!("Rapiin"), MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND) == IDYES }
     }
 
+    /// Termasuk flashdisk, untuk memilih tujuan pindah.
+    pub fn all_drives() -> Vec<PathBuf> {
+        let mask = unsafe { GetLogicalDrives() };
+        (0..26u8).filter(|i| mask & (1 << i) != 0).map(|i| format!("{}:\\", (b'A' + i) as char))
+            .filter(|d| matches!(unsafe { GetDriveTypeW(PCWSTR(wide(d.as_ref()).as_ptr())) }, 2..=4))
+            .map(PathBuf::from).collect()
+    }
+
+    /// Folder tersembunyi atau milik sistem menurut Windows.
+    pub fn hidden(e: &std::fs::DirEntry) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        e.metadata().map_or(true, |m| m.file_attributes() & 6 != 0)
+    }
+
     /// Semua drive tetap: C:\, D:\, dan seterusnya. Flashdisk dan drive jaringan tidak ikut.
     pub fn drives() -> Vec<PathBuf> {
         let mask = unsafe { GetLogicalDrives() };
@@ -397,22 +438,28 @@ mod imp {
         String::from_utf16_lossy(&buf).trim_end_matches('\0').trim().to_string()
     }
     pub fn task_manager() {
-        unsafe {
+        super::aside(|| unsafe {
             ShellExecuteW(HWND::default(), windows::core::w!("open"), windows::core::w!("taskmgr.exe"), None, None, SW_SHOWNORMAL);
-        }
+        });
     }
 
     /// Sudut membulat untuk jendela tanpa bar bawaan (Windows 11; diabaikan di versi lama).
+    /// Sudut membulat dimatikan saat layar penuh, supaya tidak ada celah di pojok layar.
+    pub fn corners(round: bool) {
+        use windows::Win32::Graphics::Dwm::*;
+        let pref = if round { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
+        unsafe {
+            let _ = DwmSetWindowAttribute(HWND(OWNER.load(std::sync::atomic::Ordering::Relaxed) as *mut _), DWMWA_WINDOW_CORNER_PREFERENCE,
+                &pref as *const _ as *const _, std::mem::size_of_val(&pref) as u32);
+        }
+    }
+
     pub fn round_corners(cc: &eframe::CreationContext) {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        use windows::Win32::Graphics::Dwm::*;
         let Ok(h) = cc.window_handle() else { return };
         if let RawWindowHandle::Win32(w) = h.as_raw() {
-            let pref = DWMWCP_ROUND;
-            unsafe {
-                let _ = DwmSetWindowAttribute(HWND(w.hwnd.get() as *mut _), DWMWA_WINDOW_CORNER_PREFERENCE,
-                    &pref as *const _ as *const _, std::mem::size_of_val(&pref) as u32);
-            }
+            OWNER.store(w.hwnd.get(), std::sync::atomic::Ordering::Relaxed);
+            corners(true);
         }
     }
 
@@ -430,7 +477,7 @@ mod imp {
     }
     /// Windows sendiri yang menampilkan konfirmasinya.
     pub fn empty_bin() {
-        unsafe { let _ = SHEmptyRecycleBinW(HWND::default(), None, 0); }
+        unsafe { let _ = SHEmptyRecycleBinW(owner(), None, 0); }
     }
 
     /// (sisa, kapasitas) sebuah drive
@@ -480,12 +527,15 @@ mod imp {
         std::fs::create_dir_all(t.parent().unwrap()).map_err(|e| e.to_string())?;
         std::fs::copy(&me, &t).map_err(|e| format!("Gagal menyalin (tutup Rapiin yang lain dulu): {e}"))?;
         let _com = Com::new();
+        let _ = std::fs::write(icon_file(&t), include_bytes!("../assets/icon.ico"));
         for l in links() {
             let make = || -> windows::core::Result<()> {
                 unsafe {
                     let s: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
                     let (w, d) = (wide(t.as_os_str()), wide(t.parent().unwrap().as_os_str()));
                     s.SetPath(PCWSTR(w.as_ptr()))?;
+                    let i = wide(icon_file(&t).as_os_str());
+                    s.SetIconLocation(PCWSTR(i.as_ptr()), 0)?;
                     s.SetWorkingDirectory(PCWSTR(d.as_ptr()))?;
                     let f: IPersistFile = s.cast()?;
                     let lw = wide(l.as_os_str());
@@ -494,7 +544,57 @@ mod imp {
             };
             make().map_err(|e| format!("Pintasan gagal dibuat: {e}"))?;
         }
+        fix_icons();
+        unsafe {
+            // Gambar untuk program ini sudah berubah; jangan pakai yang tersimpan.
+            let w = wide(t.as_os_str());
+            SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, Some(w.as_ptr() as *const _), None);
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+        }
         Ok(t)
+    }
+
+    /// Nama berkasnya ikut versi gambar. Windows mengingat ikon per nama berkas, jadi nama baru
+    /// memaksanya memakai gambar yang baru.
+    fn icon_file(exe: &Path) -> PathBuf {
+        exe.with_file_name("ikon-biru.ico")
+    }
+
+    /// Betulkan ikon di Desktop, Start Menu, dan taskbar yang masih memakai gambar lama.
+    pub fn fix_icons() {
+        let Some(t) = target().filter(|t| t.exists()) else { return };
+        let ico = icon_file(&t);
+        if !ico.exists() { let _ = std::fs::write(&ico, include_bytes!("../assets/icon.ico")); }
+        let mut v = links();
+        if let Some(r) = known("Roaming") {
+            let pins = r.join("Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar");
+            v.extend(std::fs::read_dir(pins).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk"))));
+        }
+        let ours = crate::rules::norm_path(&t);
+        for l in v.iter().filter(|l| l.exists()) {
+            let fix = || -> windows::core::Result<()> {
+                unsafe {
+                    let s: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+                    let f: IPersistFile = s.cast()?;
+                    let lw = wide(l.as_os_str());
+                    f.Load(PCWSTR(lw.as_ptr()), STGM_READWRITE)?;
+                    let text = |b: &[u16]| String::from_utf16_lossy(b).split('\0').next().unwrap_or("").to_string();
+                    let mut b = [0u16; 1024];
+                    s.GetPath(&mut b, std::ptr::null_mut(), 0)?;
+                    // Pintasan milik aplikasi lain tidak disentuh.
+                    if crate::rules::norm(&text(&b)) != ours { return Ok(()); }
+                    let (mut c, mut n) = ([0u16; 1024], 0);
+                    s.GetIconLocation(&mut c, &mut n)?;
+                    if crate::rules::norm(&text(&c)) == crate::rules::norm_path(&ico) { return Ok(()); }
+                    let i = wide(ico.as_os_str());
+                    s.SetIconLocation(PCWSTR(i.as_ptr()), 0)?;
+                    f.Save(PCWSTR(lw.as_ptr()), true)?;
+                    SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, Some(lw.as_ptr() as *const _), None);
+                }
+                Ok(())
+            };
+            let _ = fix();
+        }
     }
     /// Hapus pintasan lalu tunjukkan programnya, karena .exe yang sedang jalan tidak bisa menghapus dirinya.
     pub fn uninstall() {
@@ -554,6 +654,11 @@ mod imp {
     pub fn empty_bin() {}
     pub fn bin_changed() {}
     pub fn round_corners(_: &eframe::CreationContext) {}
+    pub fn corners(_: bool) {}
+    pub fn pump() {}
+    pub fn fix_icons() {}
+    pub fn all_drives() -> Vec<PathBuf> { drives() }
+    pub fn hidden(e: &std::fs::DirEntry) -> bool { e.file_name().to_string_lossy().starts_with('.') }
     pub fn cpu_name() -> String { "Prosesor".into() }
     pub fn cpu_times() -> (u64, u64) {
         let s = std::fs::read_to_string("/proc/stat").unwrap_or_default();
@@ -568,5 +673,8 @@ mod imp {
     pub fn install() -> Result<PathBuf, String> { Err("Hanya untuk Windows".into()) }
     pub fn uninstall() {}
 }
+
+/// Sekali per pembukaan, di belakang layar.
+pub fn refresh_icons() { aside(fix_icons); }
 
 pub use imp::*;

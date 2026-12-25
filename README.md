@@ -12,7 +12,9 @@ Aplikasi Windows untuk merapikan isi laptop: pindai, kategorikan, dan hapus file
 - Saran bersih-bersih dan pencarian file duplikat berdasarkan isi
 - Pemantau CPU, RAM, SSD, baterai, dan aplikasi yang paling banyak memakai
 - Halaman Recycle Bin: kembalikan file ke tempat asal atau hapus permanen
-- Pratinjau cepat dengan spasi, dan memindahkan file ke folder atau drive lain
+- Tab: tiap tab punya folder, kategori, pencarian, dan urutannya sendiri
+- Memutar video dan lagu serta melihat foto langsung di dalam aplikasi, termasuk layar penuh
+- Pratinjau cepat dengan spasi, dan memindahkan file ke folder atau drive lain dengan pemilih folder sendiri
 - Foto dan video yang mirip, bukan cuma yang sama persis
 - Pembersih `node_modules`, `build`, dan folder proyek lain yang bisa dibuat ulang
 - Daftar aplikasi terpasang, kapan terakhir dibuka, dan tombol copot

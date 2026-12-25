@@ -45,6 +45,29 @@ pub struct Category {
     pub words: Vec<String>,
 }
 
+/// Satu tab: folder, kategori, pencarian, dan urutannya sendiri.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedTab {
+    pub inside: Vec<String>,
+    pub cat: Option<String>,
+    /// Pencarian, saran, dan status hanya diingat selama Rapiin terbuka.
+    #[serde(skip)]
+    pub search: String,
+    #[serde(skip)]
+    pub tip: Option<usize>,
+    #[serde(skip)]
+    pub show: u8,
+    #[serde(skip)]
+    pub id: u64,
+    pub view: u8,
+    pub sort: u8,
+    pub by_folder: bool,
+    pub flat: bool,
+    pub min_mb: f32,
+    pub min_age: u32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -71,6 +94,11 @@ pub struct Config {
     pub by_folder: bool,
     /// Langsung ke folder tempat filenya, tanpa lewat folder utama
     pub flat: bool,
+    /// Tab yang terbuka, supaya kembali seperti semula saat Rapiin dibuka lagi
+    #[serde(default)]
+    pub tabs: Vec<SavedTab>,
+    #[serde(default)]
+    pub tab_on: usize,
     /// 0 = terang, 1 = gelap, 2 = ikut Windows
     pub theme: u8,
     /// Ingatkan kalau sisa ruang drive di bawah sekian persen
@@ -119,6 +147,8 @@ impl Default for Config {
             by_folder: false,
             flat: false,
             theme: 0,
+            tabs: vec![],
+            tab_on: 0,
             low_pct: 10,
         }
     }

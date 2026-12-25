@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-mod health; mod junk; #[cfg_attr(not(windows), allow(dead_code))] mod apps; mod index; mod folders; mod mover; mod projects; mod similar; mod platform; mod rules; mod scan; mod thumbs; mod trash; #[cfg_attr(not(windows), allow(dead_code))] mod why; mod ui;
+mod health; mod junk; #[cfg_attr(not(windows), allow(dead_code))] mod apps; mod index; mod folders; mod mover; mod projects; mod similar; mod platform; mod player; mod rules; mod scan; mod thumbs; mod trash; #[cfg_attr(not(windows), allow(dead_code))] mod why; mod ui;
 fn main() -> eframe::Result {
     // Dijalankan Windows saat menyala, kalau pengingatnya dinyalakan: cek sebentar lalu selesai.
     if std::env::args().any(|a| a == "--cek") {
