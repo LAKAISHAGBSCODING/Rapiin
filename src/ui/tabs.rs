@@ -17,6 +17,7 @@ fn label(t: &SavedTab) -> (&'static str, String) {
         return (ic::FOLDER, p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned()));
     }
     if let Some(i) = t.tip { return (if i == SHOTS { ic::CAMERA } else { ic::SPARKLE }, TIPS[i].0.into()); }
+    if let Some(l) = &t.label { return (ic::TAG, l.clone()); }
     if let Some(c) = &t.cat { return (ic::TAG, c.clone()); }
     (ic::FILES, "Semua file".into())
 }
@@ -28,7 +29,7 @@ impl App {
             cat: self.cat.clone(), search: self.search.clone(),
             view: self.cfg.view, sort: SORTS.iter().position(|s| (s.0, s.1) == self.sort).unwrap_or(self.cfg.sort as usize) as u8,
             by_folder: self.cfg.by_folder, flat: self.cfg.flat, min_mb: self.min_mb, min_age: self.min_age,
-            tip: self.tip, show: SHOWS.iter().position(|s| *s == self.show).unwrap_or(0) as u8,
+            tip: self.tip, label: self.label.clone(), show: SHOWS.iter().position(|s| *s == self.show).unwrap_or(0) as u8,
             id: self.cfg.tabs.get(self.cfg.tab_on).map_or(0, |t| t.id),
         }
     }
@@ -37,6 +38,7 @@ impl App {
         self.cfg.tab_on = k;
         let t = self.cfg.tabs[k].clone();
         self.inside = t.inside.iter().map(|p| std::path::Path::new(p).into()).collect();
+        self.label = t.label;
         (self.cat, self.search, self.tip, self.show) = (t.cat, t.search, t.tip, SHOWS[(t.show as usize).min(3)]);
         (self.cfg.view, self.cfg.sort, self.cfg.by_folder, self.cfg.flat) = (t.view, t.sort, t.by_folder, t.flat);
         if let Some(s) = SORTS.get(t.sort as usize) { self.sort = (s.0, s.1); }

@@ -4,7 +4,7 @@ use super::*;
 use super::picker::{Picked, Picker};
 use crate::player::{self, Player};
 use crate::why::Cause;
-use crate::{apps, index, mover, projects, similar};
+use crate::{apps, index, projects, similar};
 
 use super::viewer::{self, Viewer, TEXT};
 
@@ -15,16 +15,23 @@ pub struct Toast {
     undo: Vec<Entry>,
     /// Folder hasilnya, untuk dibuka
     go: Option<PathBuf>,
+    /// Yang baru dipindah (sekarang, asal), untuk dikembalikan
+    back: Vec<(PathBuf, PathBuf)>,
     left: f32,
 }
 
 impl Toast {
     pub fn new(text: String, undo: Vec<Entry>) -> Option<Self> {
-        Some(Toast { left: if undo.is_empty() { 4.0 } else { 8.0 }, text, undo, go: None })
+        Some(Toast { left: if undo.is_empty() { 4.0 } else { 8.0 }, text, undo, go: None, back: vec![] })
     }
     pub fn with(mut self, go: Option<PathBuf>) -> Self {
         if go.is_some() { self.left = 8.0; }
         self.go = go;
+        self
+    }
+    pub fn back(mut self, v: Vec<(PathBuf, PathBuf)>) -> Self {
+        if !v.is_empty() { self.left = 8.0; }
+        self.back = v;
         self
     }
 }
@@ -50,16 +57,6 @@ pub struct Summary {
     pub wiped: usize,
     pub warned: usize,
     pub lines: Vec<String>,
-}
-
-/// Tujuan pindah beserta daftarnya, disiapkan sekali saat folder dipilih.
-struct Dest {
-    dir: PathBuf,
-    jobs: Vec<Job>,
-    size: u64,
-    far: u64,
-    free: Option<u64>,
-    lines: Vec<String>,
 }
 
 use std::sync::atomic::{AtomicU64, AtomicUsize};
@@ -92,7 +89,7 @@ pub fn watch() {
             let t = SINCE.load(Ordering::Relaxed);
             if t == 0 || t == noted || clock().saturating_sub(t) < 5 { continue; }
             noted = t;
-            let page = [Tab::Files, Tab::Tips, Tab::Bin, Tab::Projects, Tab::Apps, Tab::Health, Tab::Dups, Tab::Cats, Tab::Rules, Tab::History]
+            let page = [Tab::Files, Tab::Tips, Tab::Bin, Tab::Projects, Tab::Apps, Tab::Health, Tab::Dups, Tab::Cats, Tab::Rules, Tab::History, Tab::Map]
                 .into_iter().find(|p| *p as usize == PAGE.load(Ordering::Relaxed)).map_or("?", title);
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(cfg_dir().join("macet.txt")) {
@@ -101,6 +98,9 @@ pub fn watch() {
         }
     });
 }
+
+/// Kabar dari pemantau pencopot: kunci, nama, ukuran, dan daftar terbaru
+type Gone = (String, String, u64, Vec<apps::AppInfo>);
 
 pub struct More {
     pub rev: u64,
@@ -123,12 +123,43 @@ pub struct More {
     pub side: side::Side,
     /// Diminta dari menu klik kanan: pindah (2) atau salin (3)
     pub take: Option<u8>,
+    pub bag: Vec<PathBuf>,
+    pub wheel: gulir::Wheel,
+    /// Ada file yang dipilih, kapan terakhir diperiksa, dan sisa pemeriksaan setelah klik
+    pub picking: bool,
+    pub picked_at: f64,
+    pub poked: u8,
+    pub made: Vec<PathBuf>,
+    pub ctx: egui::Context,
+    pub live: Option<crate::live::Live>,
+    pub live_off: bool,
+    pub live_rx: Option<Receiver<Vec<crate::live::Change>>>,
+    pub live_at: f64,
+    pub live_full: f64,
+    pub live_small: f64,
+    /// Ctrl+V sedang ditahan, dan kapan terakhir menempel
+    pub held: bool,
+    pub pasted: f64,
+    pub all_empty: bool,
+    pub label: Option<label::Edit>,
+    pub map: map::Map,
+    pub tidy: Option<tidy::Tidy>,
+    pub tidied: bool,
+    pub scanned: bool,
+    pub twin: Option<twin::Twin>,
+    pub twin_for: Option<twin::Spot>,
+    pub deep: cari::Deep,
+    /// Yang baru diseret keluar; kalau jatuh lagi di sini, abaikan
+    pub flung: Vec<PathBuf>,
     pub toast: Option<Toast>,
     /// Yang sedang berjalan adalah pindai; tandanya di tombol kiri
     pub scanning: bool,
     /// Kapan penghapusan dimulai; yang cepat tidak perlu tanda apa pun
     pub since: Option<std::time::Instant>,
     screen_on: bool,
+    /// Seluruh jendela memenuhi layar (F11), dan yang sudah dikirim ke Windows
+    pub wide: bool,
+    full_on: bool,
     /// Terakhir mouse atau tombol dipakai; setelah itu tombolnya menghilang
     awake: f64,
     pub volume: f32,
@@ -141,7 +172,6 @@ pub struct More {
     pub preview: Option<PathBuf>,
     pub big: Thumbs,
     text: (PathBuf, String),
-    dest: Option<Dest>,
     pub similar: Option<Vec<Vec<String>>>,
     pub sim: bool,
     pub report_moved: bool,
@@ -151,6 +181,14 @@ pub struct More {
     heavy_fail: bool,
     apps: Option<Vec<apps::AppInfo>>,
     apps_rx: Option<Receiver<Vec<apps::AppInfo>>>,
+    /// Daftarnya perlu dibaca ulang diam-diam saat halamannya dibuka lagi
+    pub apps_old: bool,
+    /// Aplikasi yang pencopotnya sedang terbuka
+    app_wait: Vec<String>,
+    app_gone: (std::sync::mpsc::Sender<Gone>, Receiver<Gone>),
+    /// Ikon asli tiap aplikasi, datang satu per satu
+    app_pic: HashMap<String, egui::TextureHandle>,
+    app_pic_rx: Option<Receiver<(String, egui::ColorImage)>>,
     apps_sort: u8,
     apps_q: String,
     app_ask: Option<usize>,
@@ -162,14 +200,14 @@ pub struct More {
 impl More {
     pub fn new(ctx: &egui::Context) -> Self {
         More {
-            rev: 0, scan_rev: 0, sum: None, picker: None, last_dir: None, player: None, auto: false, screen: false, after: None, clean: None, viewer: None, unpack: None, rename: None, run: None, side: side::Side::new(), take: None, toast: None, scanning: false, since: None, screen_on: false, awake: 0.0, volume: 0.8, mute: false,
-            hover: None, picked: None, last: None, preview: None, big: Thumbs::large(ctx), text: Default::default(), dest: None, similar: None,
-            sim: false, report_moved: false, heavy: None, heavy_rx: None, heavy_ask: false, heavy_fail: false, apps: None, apps_rx: None, apps_sort: 0,
+            rev: 0, scan_rev: 0, sum: None, picker: None, last_dir: None, player: None, auto: false, screen: false, after: None, clean: None, viewer: None, unpack: None, rename: None, run: None, side: side::Side::new(), take: None, bag: vec![], wheel: gulir::Wheel::new(), picking: false, picked_at: -1.0, poked: 0, made: vec![], ctx: ctx.clone(), live: None, live_off: false, live_rx: None, live_at: 0.0, live_full: -90.0, live_small: 0.0, held: false, pasted: -1.0, all_empty: false, label: None, map: map::Map::new(), tidy: None, tidied: false, scanned: false, twin: None, twin_for: None, deep: Default::default(), flung: vec![], toast: None, scanning: false, since: None, screen_on: false, wide: false, full_on: false, awake: 0.0, volume: 0.8, mute: false,
+            hover: None, picked: None, last: None, preview: None, big: Thumbs::large(ctx), text: Default::default(), similar: None,
+            sim: false, report_moved: false, heavy: None, heavy_rx: None, heavy_ask: false, heavy_fail: false, apps: None, apps_rx: None, apps_old: false, app_wait: vec![], app_gone: channel(), app_pic: HashMap::new(), app_pic_rx: None, apps_sort: 0,
             apps_q: String::new(), app_ask: None, index_rx: None, hide_low: false, startup: platform::at_startup(),
         }
     }
     pub fn busy_window(&self) -> bool {
-        self.preview_open() || self.dest.is_some() || self.heavy_ask || self.app_ask.is_some()
+        self.preview_open() || self.label.is_some() || self.tidy.is_some() || self.heavy_ask || self.app_ask.is_some()
     }
     pub fn preview_open(&self) -> bool {
         self.preview.is_some() || self.picker.is_some() || self.viewer.is_some() || self.rename.is_some() || self.run.is_some()
@@ -379,7 +417,33 @@ impl App {
             }
         }
         if let Some(Ok(v)) = self.more.apps_rx.as_ref().map(|r| r.try_recv()) {
-            (self.more.apps, self.more.apps_rx) = (Some(v), None);
+            let (tx, rx) = channel();
+            let have: std::collections::HashSet<String> = self.more.app_pic.keys().cloned().collect();
+            let (list, ctx, px) = (v.clone(), self.more.ctx.clone(), (40.0 * self.more.ctx.pixels_per_point()).ceil() as u32);
+            std::thread::spawn(move || {
+                let _com = platform::Com::new();
+                platform::gentle();
+                let links = platform::shortcuts();
+                for a in list.into_iter().filter(|a| !have.contains(&a.name)) {
+                    let Some((w, h, b)) = platform::app_icon(&a, &links, px) else { continue };
+                    if tx.send((a.name, egui::ColorImage::from_rgba_premultiplied([w, h], &b))).is_err() { return; }
+                    ctx.request_repaint();
+                }
+            });
+            (self.more.apps, self.more.apps_rx, self.more.app_pic_rx) = (Some(v), None, Some(rx));
+        }
+        while let Ok((key, name, size, list)) = self.more.app_gone.1.try_recv() {
+            self.more.app_wait.retain(|k| *k != key);
+            if list.iter().any(|a| a.key == key) { continue; }
+            // Nomor urut di daftar lama tidak berlaku lagi.
+            (self.more.apps, self.more.app_ask) = (Some(list), None);
+            self.log_line(format!("Dicopot  {name}"));
+            self.more.toast = Toast::new(if size > 0 { format!("{name} sudah dicopot, sekitar {} lega", human(size)) } else { format!("{name} sudah dicopot") }, vec![]);
+            self.read_disks();
+        }
+        while let Some(Ok((n, i))) = self.more.app_pic_rx.as_ref().map(|r| r.try_recv()) {
+            let t = self.more.ctx.load_texture(&n, i, egui::TextureOptions::LINEAR);
+            self.more.app_pic.insert(n, t);
         }
     }
 
@@ -388,7 +452,7 @@ impl App {
     pub fn preview_keys(&mut self, ctx: &egui::Context) {
         let hover = self.more.hover.take();
         if let Some(h) = hover { self.more.last = Some(h); }
-        let blocked = ctx.wants_keyboard_input() || self.confirm.is_some() || self.report.is_some() || self.more.dest.is_some() || self.more.picker.is_some() || self.more.viewer.is_some() || self.more.rename.is_some() || self.more.run.is_some();
+        let blocked = ctx.wants_keyboard_input() || self.confirm.is_some() || self.report.is_some() || self.more.picker.is_some() || self.more.viewer.is_some() || self.more.rename.is_some() || self.more.run.is_some();
         if blocked || !matches!(self.tab, Tab::Files | Tab::Dups) { return; }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
             if self.more.preview.as_ref().is_some_and(|p| player::plays(ext_of(&norm_path(p)))) { return self.toggle_play(ctx); }
@@ -435,11 +499,20 @@ impl App {
     pub fn screen_mode(&mut self, ctx: &egui::Context) -> bool {
         let m = &mut self.more;
         m.screen &= m.clean.is_some() || m.preview.as_ref().is_some_and(|p| fills(ext_of(&norm_path(p))));
+        // F11: foto dan video membesar sendiri; di halaman lain seluruh jendelanya.
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11)) {
+            let media = m.clean.is_some() || m.preview.as_ref().is_some_and(|p| fills(ext_of(&norm_path(p))));
+            if m.screen { m.screen = false; } else if media && !m.wide { m.screen = true; } else { m.wide ^= true; }
+        }
+        let full = m.screen || m.wide;
+        if full != m.full_on {
+            m.full_on = full;
+            crate::platform::corners(!full);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(full));
+        }
         if m.screen != m.screen_on {
             m.screen_on = m.screen;
             m.awake = ctx.input(|i| i.time);
-            crate::platform::corners(!m.screen);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(m.screen));
         }
         m.screen_on
     }
@@ -594,7 +667,7 @@ impl App {
                 let k = ((r.width() - 16.0) / s.x).min((r.height() - 16.0) / s.y).min(2.0);
                 egui::Image::new(&t).corner_radius(8).paint_at(ui, egui::Rect::from_center_size(r.center(), s * k));
             } else {
-                badge(ui, egui::Rect::from_center_size(r.center(), egui::vec2(96.0, 96.0)), &e.cat, color);
+                { let n = e.name.to_lowercase(); seni::sheet(ui, egui::Rect::from_center_size(r.center(), egui::vec2(104.0, 104.0)), ext_of(&n), &e.cat, color); }
                 if !more.big.loaded(e) { ui.painter().text(r.center() + egui::vec2(0.0, 74.0), egui::Align2::CENTER_CENTER, "Memuat...", egui::FontId::proportional(13.0), muted()); }
             }
             if media {
@@ -722,7 +795,8 @@ impl App {
         let busy = self.deleting || (self.rx.is_some() && !self.more.scanning);
         let slow = busy && self.more.since.is_none_or(|t| t.elapsed().as_millis() > 500);
         if busy && !slow { ctx.request_repaint_after(std::time::Duration::from_millis(120)); }
-        if self.more.toast.is_none() && !slow { return; }
+        // Menu klik kanan tidak boleh tertutup pemberitahuan.
+        if (self.more.toast.is_none() || ctx.is_context_menu_open()) && !slow { return; }
         let (mut undo, mut close, mut go) = (false, false, false);
         let free = self.rx.is_none();
         let r = egui::Area::new("pemberitahuan".into()).order(egui::Order::Tooltip).anchor(egui::Align2::CENTER_BOTTOM, [118.0, -18.0 - lift]).show(ctx, |ui| {
@@ -742,7 +816,7 @@ impl App {
                     if ui.add(Button::new(bold("Hentikan").color(Color32::from_rgb(120, 180, 255))).frame(false)).clicked() { self.cancel.store(true, Ordering::Relaxed); }
                 } else if let Some(t) = &self.more.toast {
                     ui.label(RichText::new(&t.text).color(Color32::WHITE));
-                    if !t.undo.is_empty() {
+                    if !t.undo.is_empty() || !t.back.is_empty() {
                         ui.add_space(6.0);
                         undo = ui.add_enabled(free, Button::new(bold("Urungkan").color(Color32::from_rgb(120, 180, 255))).frame(false)).clicked();
                     }
@@ -758,9 +832,9 @@ impl App {
         let Some(t) = &mut self.more.toast else { return };
         if !r.response.contains_pointer() { t.left -= ctx.input(|i| i.unstable_dt).min(0.25); }
         if undo {
-            let list = std::mem::take(&mut t.undo);
+            let (list, back) = (std::mem::take(&mut t.undo), std::mem::take(&mut t.back));
             self.more.toast = None;
-            self.undo(ctx, list);
+            if back.is_empty() { self.undo(ctx, list); } else { self.shift_undo(ctx, back); }
         } else if go {
             let d = t.go.take();
             self.more.toast = None;
@@ -784,99 +858,10 @@ impl App {
         match what {
             0 => self.add_folder(p),
             1 => { self.cfg.in_use_folders.insert(norm_path(&p)); self.changed(); }
-            3 => self.start_copy(ctx, p),
             4 => if let Some((z, only)) = self.more.unpack.take() { self.unpack(ctx, z, only, Some(p)); },
             5 => if !self.cfg.pins.iter().any(|x| norm(x) == norm_path(&p)) { self.pin(&p); },
-            _ => self.set_dest(p),
+            _ => { let v = std::mem::take(&mut self.more.bag); self.shift(ctx, v.into_iter().map(|f| (f, p.clone())).collect(), what == 2); }
         }
-    }
-
-    fn set_dest(&mut self, d: PathBuf) {
-        let n = std::fs::canonicalize(&d).map_or_else(|_| norm_path(&d), |r| norm_path(&r));
-        if system_dir(&n, &self.sys).is_some() || system_dir(&norm_path(&d), &self.sys).is_some() {
-            self.note = Some(("Folder sistem tidak bisa jadi tujuan.".into(), true));
-        } else {
-            let jobs: Vec<Job> = self.files.iter().filter(|e| e.sel && e.lock.is_none())
-                .map(|e| Job { warn: e.warn.clone(), path: e.path(), size: e.size, mtime: e.mtime }).collect();
-            let root: PathBuf = d.components().take(2).collect();
-            self.more.dest = Some(Dest {
-                size: jobs.iter().map(|j| j.size).sum(),
-                far: jobs.iter().filter(|j| !mover::same_drive(&j.path, &d)).map(|j| j.size).sum(),
-                free: platform::space(&root).map(|s| s.0),
-                lines: warnings(&jobs),
-                dir: d,
-                jobs,
-            });
-        }
-    }
-
-    fn move_modal(&mut self, ctx: &egui::Context) {
-        let Some(Dest { dir: d, jobs, size, far, free, lines }) = &self.more.dest else { return };
-        let (far, free) = (*far, *free);
-        let full = far > 0 && free.is_some_and(|f| f < far + (200 << 20));
-        let (mut go, mut no) = (false, false);
-        let hide = modal("pindah", ctx, 480.0, |ui| {
-            ui.heading(format!("Pindahkan {} file?", num(jobs.len())));
-            ui.add(egui::Label::new(format!("{} ke {}", human(*size), d.display())).wrap());
-            for w in lines { ui.label(RichText::new(w).color(locked())); }
-            if full { ui.label(RichText::new(format!("Ruang di tujuan tidak cukup, sisa {}.", human(free.unwrap_or(0)))).color(danger())); }
-            else if far > 0 { ui.add(egui::Label::new(RichText::new("Tujuannya drive lain: tiap file disalin, dicocokkan isinya, baru yang lama dihapus.").color(muted())).wrap()); }
-            ui.add_space(6.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                go = ui.add_enabled(!jobs.is_empty() && !full, primary("Pindahkan", solid())).clicked();
-                no = ui.button("Batal").clicked();
-            });
-        });
-        if !(go || no || hide) { return; }
-        let Some(Dest { dir: d, jobs, .. }) = self.more.dest.take() else { return };
-        if !go { return; }
-        self.busy = "Memindahkan...".into();
-        self.deleting = true;
-        self.more.since = Some(std::time::Instant::now());
-        self.more.toast = None;
-        let (cfg, sys) = (self.cfg.clone(), self.sys.clone());
-        self.spawn(ctx, move |send, cancel| {
-            let all = jobs.len();
-            let mut out = vec![];
-            let mut seen = HashMap::new();
-            for (i, j) in jobs.into_iter().enumerate() {
-                send(Msg::Progress(format!("Memindahkan... {} dari {all}", i + 1)));
-                let r = if cancel.load(Ordering::Relaxed) { Err("Dibatalkan".into()) }
-                    else { verify_with(&j, &cfg, &sys, &mut seen).and_then(|_| { player::wait_free(&j.path); mover::move_file(&j.path, &d) }) };
-                out.push((j.path, j.size, r));
-            }
-            send(Msg::Moved(out));
-        });
-    }
-
-    pub fn moved(&mut self, r: Vec<(PathBuf, u64, Result<PathBuf, String>)>) {
-        let to: HashMap<PathBuf, PathBuf> = r.iter().filter_map(|x| Some((x.0.clone(), x.2.as_ref().ok()?.clone()))).collect();
-        let roots: Vec<String> = self.cfg.folders.iter().map(|f| norm(f)).collect();
-        let mut kinds = HashMap::new();
-        let (cfg, sys) = (&self.cfg, &self.sys);
-        self.files.retain_mut(|e| {
-            if !e.sel { return true; }
-            let Some(p) = to.get(&e.path()) else { return true };
-            let n = norm_path(p);
-            let (Some(dir), Some(name)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) else { return false };
-            if !roots.iter().any(|r| inside(&n, r)) { return false; }
-            (e.folder, e.name, e.sel) = (dir.into(), name.into(), false);
-            (e.in_project, e.in_app) = folder_kind(dir, sys, &mut kinds);
-            e.mtime = std::fs::metadata(p).ok().and_then(|m| m.modified().ok());
-            classify(e, cfg, sys);
-            true
-        });
-        (self.dups, self.more.similar) = (None, None);
-        let lines = r.iter().map(|x| match &x.2 {
-            Ok(p) => format!("Dipindahkan  {}  {} ke {}", human(x.1), x.0.display(), p.display()),
-            Err(e) => format!("Tidak dipindahkan ({e})  {}", x.0.display()),
-        }).collect();
-        self.log_lines(lines);
-        self.read_disks();
-        self.more.report_moved = true;
-        self.finish(r.into_iter().map(|x| (x.0, x.1, x.2.map(|_| ()))).collect(), vec![]);
-        self.deleting = false;
-        self.save_index();
     }
 
     // ---------- mirip ----------
@@ -1054,7 +1039,7 @@ impl App {
     // ---------- aplikasi ----------
 
     pub fn apps_tab(&mut self, ui: &mut Ui) {
-        if self.more.apps.is_none() && self.more.apps_rx.is_none() {
+        if (self.more.apps.is_none() || std::mem::take(&mut self.more.apps_old)) && self.more.apps_rx.is_none() {
             let (tx, rx) = channel();
             self.more.apps_rx = Some(rx);
             let ctx = ui.ctx().clone();
@@ -1063,7 +1048,7 @@ impl App {
         let more = &mut self.more;
         ui.horizontal(|ui| {
             segmented(ui, &mut more.apps_sort, &[(0, "Terbesar"), (1, "Lama tak dibuka"), (2, "Nama")], 122.0);
-            ui.add(egui::TextEdit::singleline(&mut more.apps_q).hint_text(RichText::new("Cari aplikasi").color(muted())).desired_width(170.0).margin(egui::vec2(10.0, 7.0)));
+            ui.add(egui::TextEdit::singleline(&mut more.apps_q).hint_text(RichText::new("Cari aplikasi").color(muted())).desired_width((ui.available_width() - 335.0).clamp(80.0, 220.0)).margin(egui::vec2(10.0, 7.0)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Muat ulang").clicked() { more.apps = None; }
                 if ui.button("Pengaturan Windows").on_hover_text("Untuk aplikasi dari Microsoft Store").clicked() { std::thread::spawn(|| platform::run("ms-settings:appsfeatures", "")); }
@@ -1090,17 +1075,24 @@ impl App {
             let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), egui::Sense::hover());
             let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
             p.line_segment([egui::pos2(r.left() + 52.0, r.bottom()), r.right_bottom()], egui::Stroke::new(1.0_f32, line()));
-            // Warna tetap per nama supaya mudah dikenali.
-            let hue = a.name.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) as usize;
-            let c = [[0, 122, 255], [175, 82, 222], [52, 160, 89], [235, 120, 0], [88, 86, 214], [220, 50, 90], [30, 140, 165]][hue % 7];
-            let b = egui::Rect::from_center_size(r.left_center() + egui::vec2(24.0, 0.0), egui::vec2(36.0, 36.0));
-            ui.painter().rect_filled(b, 9.0, Color32::from_rgb(c[0], c[1], c[2]));
-            ui.painter().text(b.center(), egui::Align2::CENTER_CENTER, a.name.chars().next().unwrap_or('?').to_uppercase().to_string(), egui::FontId::new(18.0, egui::FontFamily::Name("bold".into())), Color32::WHITE);
+            let b = egui::Rect::from_center_size(r.left_center() + egui::vec2(24.0, 0.0), egui::vec2(38.0, 38.0));
+            match more.app_pic.get(&a.name) {
+                Some(t) => egui::Image::new(t).paint_at(ui, b),
+                None => {
+                    // Tanpa ikon: huruf depannya, dengan warna tetap per nama.
+                    let hue = a.name.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) as usize;
+                    let c = [[0, 122, 255], [175, 82, 222], [52, 160, 89], [235, 120, 0], [88, 86, 214], [220, 50, 90], [30, 140, 165]][hue % 7];
+                    seni::stamp(ui, b, seni::Art::Tile, Color32::from_rgb(c[0], c[1], c[2]));
+                    ui.painter().text(b.center(), egui::Align2::CENTER_CENTER, a.name.chars().next().unwrap_or('?').to_uppercase().to_string(), egui::FontId::new(18.0, egui::FontFamily::Name("bold".into())), Color32::WHITE);
+                }
+            }
             let w = r.width() - 380.0;
             put(ui, &p, a.name.as_str(), 14.5, ink(), r.min + egui::vec2(54.0, 9.0), w);
-            put(ui, &p, a.publisher.as_str(), 12.5, muted(), r.min + egui::vec2(54.0, 29.0), w);
+            let pal = apps::shares(v, i).map(|k| format!("{}. Ukurannya dihitung bareng {}", a.publisher, v[k].name));
+            put(ui, &p, pal.unwrap_or_else(|| a.publisher.clone()), 12.5, muted(), r.min + egui::vec2(54.0, 29.0), w);
             put(ui, &p, if a.size > 0 { human(a.size) } else { "-".into() }, 14.0, ink(), egui::pos2(r.right() - 320.0, r.top() + 18.0), 90.0);
-            put(ui, &p, format!("dibuka {}", ago(a.last)), 13.0, muted(), egui::pos2(r.right() - 230.0, r.top() + 19.0), 140.0);
+            let wait = more.app_wait.contains(&a.key);
+            put(ui, &p, if wait { "menunggu pencopot".into() } else { format!("dibuka {}", ago(a.last)) }, 13.0, if wait { accent() } else { muted() }, egui::pos2(r.right() - 230.0, r.top() + 19.0), 140.0);
             let br = egui::Rect::from_center_size(egui::pos2(r.right() - 40.0, r.center().y), egui::vec2(72.0, 32.0));
             if ui.put(br, Button::new(RichText::new("Copot").color(danger()))).clicked() { ask = Some(i); }
         });
@@ -1110,9 +1102,27 @@ impl App {
     fn app_modal(&mut self, ctx: &egui::Context) {
         let Some(a) = self.more.app_ask.and_then(|i| self.more.apps.as_ref()?.get(i)).cloned() else { self.more.app_ask = None; return };
         let (mut go, mut no) = (false, false);
+        let pal = self.more.apps.as_ref().and_then(|v| Some(v[apps::shares(v, self.more.app_ask?)?].name.clone()));
+        if apps::orphan(&a) {
+            // Pencopotnya sudah hilang tapi foldernya masih ada.
+            let hide = modal("copot-sisa", ctx, 440.0, |ui| {
+                ui.add(egui::Label::new(bold(format!("Pencopot {} sudah tidak ada", a.name)).size(20.0)).wrap());
+                ui.add(egui::Label::new("Kemungkinan aplikasinya sudah dicopot dan tinggal foldernya. Buka foldernya, lihat isinya, lalu hapus kalau memang tidak dipakai lagi.").wrap());
+                ui.add_space(6.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    go = ui.add(primary("Buka foldernya", solid())).clicked();
+                    no = ui.button("Batal").clicked();
+                });
+            });
+            if go { self.go_folder(ctx, vec![PathBuf::from(&a.folder)]); }
+            if go || no || hide { self.more.app_ask = None; }
+            return;
+        }
         let hide = modal("copot", ctx, 440.0, |ui| {
             ui.add(egui::Label::new(bold(format!("Copot {}?", a.name)).size(20.0)).wrap());
-            ui.add(egui::Label::new("Rapiin membuka pencopot resmi dari aplikasinya. Ikuti langkah di jendela yang muncul, lalu klik Muat ulang.").wrap());
+            ui.add(egui::Label::new("Rapiin membuka pencopot resmi dari aplikasinya. Ikuti langkah di jendela yang muncul. Setelah selesai, aplikasinya hilang sendiri dari daftar ini.").wrap());
+            if a.name.starts_with("Microsoft Edge") { ui.add(egui::Label::new(RichText::new("Sebaiknya jangan. Beberapa bagian Windows dan aplikasi lain bergantung pada Edge.").color(locked())).wrap()); }
+            if let Some(p) = &pal { ui.add(egui::Label::new(RichText::new(format!("Ukurannya persis sama dengan {p}, jadi kemungkinan filenya dipakai bareng dan ruang yang lega cuma sedikit.")).color(muted())).wrap()); }
             ui.add_space(6.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 go = ui.add(primary("Buka pencopot", danger())).clicked();
@@ -1125,6 +1135,16 @@ impl App {
                     // Windows bisa menunggu izin admin; jangan sampai Rapiin ikut menunggu.
                     std::thread::spawn(move || { let _com = platform::Com::new(); platform::run(&e, &x) });
                     self.log_line(format!("Pencopot dibuka  {}", a.name));
+                    if !self.more.app_wait.contains(&a.key) {
+                        self.more.app_wait.push(a.key.clone());
+                        let (tx, c, a) = (self.more.app_gone.0.clone(), ctx.clone(), apps::AppInfo { size: if pal.is_some() { 0 } else { a.size }, ..a.clone() });
+                        // Dipantau sampai catatannya hilang, paling lama 15 menit.
+                        std::thread::spawn(move || for k in 0..450 {
+                            std::thread::sleep(std::time::Duration::from_secs(2));
+                            let list = platform::apps();
+                            if k == 449 || !list.iter().any(|x| x.key == a.key) { let _ = tx.send((a.key, a.name, a.size, list)); c.request_repaint(); return; }
+                        });
+                    }
                 }
                 None => self.note = Some((format!("Pencopot {} tidak bisa dibuka. Coba lewat Pengaturan Windows.", a.name), true)),
             }
@@ -1173,7 +1193,8 @@ impl App {
         self.ops_modals(ctx);
         if let Some(w) = self.more.take.take() { self.ask_folder(ctx, w, if w == 3 { "Salin ke folder" } else { "Pindahkan ke folder" }); }
         self.picker_modal(ctx);
-        self.move_modal(ctx);
+        self.label_modal(ctx);
+        self.tidy_modal(ctx);
         self.heavy_modal(ctx);
         self.heavy_fail_modal(ctx);
         self.app_modal(ctx);

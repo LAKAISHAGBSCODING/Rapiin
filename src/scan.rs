@@ -3,7 +3,6 @@
 use crate::rules::*;
 use std::collections::HashMap;
 use std::fs::Metadata;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -215,70 +214,6 @@ pub fn scan(
     (out, st)
 }
 
-fn hash(p: &Path, limit: Option<u64>, cancel: &AtomicBool) -> Option<[u8; 32]> {
-    let mut f = std::fs::File::open(p).ok()?;
-    let mut h = blake3::Hasher::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut left = limit.unwrap_or(u64::MAX);
-    while left > 0 {
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-        let want = left.min(buf.len() as u64) as usize;
-        let k = f.read(&mut buf[..want]).ok()?;
-        if k == 0 {
-            break;
-        }
-        h.update(&buf[..k]);
-        left -= k as u64;
-    }
-    Some(*h.finalize().as_bytes())
-}
-
-/// Kelompok file yang isinya sama persis (bukan sekadar nama atau ukuran).
-pub fn duplicates(
-    items: &[(PathBuf, String, u64)],
-    cancel: &AtomicBool,
-    mut progress: impl FnMut(usize, usize),
-) -> Vec<Vec<String>> {
-    let mut by_size: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (i, x) in items.iter().enumerate() {
-        if x.2 > 0 {
-            by_size.entry(x.2).or_default().push(i);
-        }
-    }
-    let groups: Vec<_> = by_size.into_iter().filter(|(_, v)| v.len() > 1).collect();
-    let all: usize = groups.iter().map(|g| g.1.len()).sum();
-    let mut done = 0;
-    let mut out: Vec<(u64, Vec<String>)> = vec![];
-    for (size, g) in groups {
-        let mut head: HashMap<[u8; 32], Vec<usize>> = HashMap::new();
-        for i in g {
-            if let Some(h) = hash(&items[i].0, Some(65536), cancel) {
-                head.entry(h).or_default().push(i);
-            }
-            done += 1;
-            progress(done, all);
-        }
-        for g in head.into_values().filter(|v| v.len() > 1) {
-            let mut full: HashMap<[u8; 32], Vec<usize>> = HashMap::new();
-            for i in g {
-                if let Some(h) = hash(&items[i].0, None, cancel) {
-                    full.entry(h).or_default().push(i);
-                }
-            }
-            for v in full.into_values().filter(|v| v.len() > 1) {
-                out.push((size * (v.len() as u64 - 1), v.into_iter().map(|i| items[i].1.clone()).collect()));
-            }
-        }
-        if cancel.load(Ordering::Relaxed) {
-            return vec![];
-        }
-    }
-    out.sort_by(|a, b| b.0.cmp(&a.0));
-    out.into_iter().map(|x| x.1).collect()
-}
-
 #[derive(Clone, Debug)]
 pub struct Job {
     pub warn: Option<Arc<str>>,
@@ -354,8 +289,8 @@ mod tests {
         assert!(get("x.js").lock.is_some());
         assert!(get("a.txt").lock.is_none());
 
-        let items: Vec<_> = v.iter().map(|e| (e.path(), e.n(), e.size)).collect();
-        let g = duplicates(&items, &no, |_, _| {});
+        let items: Vec<_> = v.iter().map(|e| (e.path(), e.n(), e.size, e.mtime)).collect();
+        let g = crate::dup::duplicates(&items, None, &no, |_, _, _| {});
         assert_eq!(g.len(), 1);
         assert_eq!(g[0].len(), 2);
 

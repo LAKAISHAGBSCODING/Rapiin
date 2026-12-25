@@ -164,7 +164,7 @@ impl App {
                 ui.set_height(34.0);
                 let cat = category_of(&norm_path(&v.path), &self.cfg);
                 let (r, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
-                badge(ui, r, &cat, self.color(&cat));
+                { let n = norm_path(&v.path); seni::sheet(ui, r, ext_of(&n), &cat, self.color(&cat)); }
                 ui.add_space(4.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(primary("Tutup", solid())).clicked() { want = Want::Close; }
@@ -219,8 +219,8 @@ impl App {
                             left += 32.0;
                         }
                         let b = egui::Rect::from_min_size(egui::pos2(left, r.center().y - 14.0), egui::vec2(28.0, 28.0));
-                        if x.at.is_none() { ui.painter().text(b.center(), egui::Align2::CENTER_CENTER, fi::FOLDER, full(24.0), side::AMBER); }
-                        else { let c = category_of(&x.name.to_lowercase(), &self.cfg); badge(ui, b, &c, self.color(&c)); }
+                        if x.at.is_none() { seni::folder(ui, b, side::AMBER); }
+                        else { let n = x.name.to_lowercase(); let c = category_of(&n, &self.cfg); seni::sheet(ui, b, ext_of(&n), &c, self.color(&c)); }
                         let info = if x.at.is_none() { format!("{} file, {}", num(x.count), human(x.size)) } else { human(x.size) };
                         ui.painter().text(egui::pos2(r.right() - 12.0, r.center().y), egui::Align2::RIGHT_CENTER, info, egui::FontId::proportional(13.0), muted());
                         put(ui, ui.painter(), &x.name, 14.5, ink(), egui::pos2(left + 38.0, r.center().y - 9.0), r.right() - left - 190.0);
@@ -340,11 +340,12 @@ impl App {
         let roots: Vec<String> = self.cfg.folders.iter().map(|f| norm(f)).collect();
         let seen = dir.as_ref().is_some_and(|d| roots.iter().any(|r| inside(&norm_path(d), r)));
         self.log_lines(vec![format!("{text}  {}", dir.as_ref().map_or(String::new(), |d| d.display().to_string()))]);
-        if seen { self.files.extend(new); }
+        if seen { self.absorb(new); }
         self.read_disks();
         self.deleting = false;
         self.save_index();
-        self.more.toast = Toast::new(text, vec![]).map(|t| t.with(dir.filter(|_| seen)));
+        let here = self.here();
+        self.more.toast = Toast::new(text, vec![]).map(|t| t.with(dir.filter(|d| seen && here.as_ref() != Some(d))));
     }
 }
 

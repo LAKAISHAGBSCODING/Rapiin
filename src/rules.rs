@@ -45,6 +45,10 @@ pub struct Category {
     pub words: Vec<String>,
 }
 
+fn labels() -> Vec<(String, [u8; 3])> {
+    [("Kuliah", [10, 132, 255]), ("Konten", [175, 82, 222]), ("Penting", [255, 69, 58])].map(|(n, c)| (n.to_string(), c)).into()
+}
+
 /// Satu tab: folder, kategori, pencarian, dan urutannya sendiri.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -56,6 +60,8 @@ pub struct SavedTab {
     pub search: String,
     #[serde(skip)]
     pub tip: Option<usize>,
+    #[serde(skip)]
+    pub label: Option<String>,
     #[serde(skip)]
     pub show: u8,
     #[serde(skip)]
@@ -94,6 +100,18 @@ pub struct Config {
     pub by_folder: bool,
     /// Langsung ke folder tempat filenya, tanpa lewat folder utama
     pub flat: bool,
+    /// Label warna: nama dan warnanya
+    #[serde(default = "labels")]
+    pub labels: Vec<(String, [u8; 3])>,
+    /// Alamat ternormalisasi -> label yang dipasang
+    #[serde(default)]
+    pub tagged: BTreeMap<String, Vec<String>>,
+    /// Cari juga di dalam isi dokumen
+    #[serde(default)]
+    pub deep: bool,
+    /// Rapikan Downloads tiap Rapiin dibuka
+    #[serde(default)]
+    pub auto_tidy: bool,
     /// Folder yang disematkan di menu kiri
     #[serde(default)]
     pub pins: Vec<String>,
@@ -155,6 +173,10 @@ impl Default for Config {
             by_folder: false,
             flat: false,
             theme: 0,
+            labels: labels(),
+            tagged: BTreeMap::new(),
+            deep: false,
+            auto_tidy: false,
             pins: vec![],
             pins_ready: false,
             mode_bar: false,

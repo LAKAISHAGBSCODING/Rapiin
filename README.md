@@ -21,6 +21,12 @@ Aplikasi Windows untuk merapikan isi laptop: pindai, kategorikan, dan hapus file
 - Pratinjau cepat dengan spasi, dan memindahkan file ke folder atau drive lain dengan pemilih folder sendiri
 - Foto dan video yang mirip, bukan cuma yang sama persis
 - Pembersih `node_modules`, `build`, dan folder proyek lain yang bisa dibuat ulang
+- Cek isi sama per folder: file yang identik ditandai per kelompok walaupun namanya beda, lalu salinannya bisa dipilih sekaligus
+- Daftar mengikuti perubahan di laptop tanpa pindai ulang
+- Seret dan lepas ke folder atau ke aplikasi lain, Ctrl+C, Ctrl+X, Ctrl+V, folder baru, dan buat ZIP
+- Peta ruang, dan Rapikan Downloads dengan rencana yang bisa dilihat dulu
+- Pencarian sampai ke isi dokumen, dan label warna
+- Layar penuh dengan F11
 - Daftar aplikasi terpasang, kapan terakhir dibuka, dan tombol copot
 - Pengingat kalau ruang disk hampir penuh
 - Riwayat penghapusan
@@ -54,7 +60,9 @@ cargo test
 | File | Isi |
 | --- | --- |
 | `src/rules.rs` | Aturan kunci dan kategori |
-| `src/scan.rs` | Pemindaian, duplikat, dan pemeriksaan sebelum menghapus |
+| `src/dup.rs` | Pencari file yang isinya sama |
+| `src/live.rs`, `src/isi.rs`, `src/shift.rs`, `src/archive.rs` | Pemantau perubahan, isi dokumen, pindah dan salin, arsip |
+| `src/scan.rs` | Pemindaian dan pemeriksaan sebelum menghapus |
 | `src/platform.rs` | Recycle Bin, pemasangan, dan fungsi Windows lain |
 | `src/health.rs` | Pemantau kondisi laptop |
 | `src/junk.rs` | Pembersih cache dan file sementara |

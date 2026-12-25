@@ -210,9 +210,67 @@ pub fn extract(p: &Path, only: Option<&HashSet<usize>>, dest: &Path, cancel: &At
     match bad { Some(b) if done == 0 => Err(b), Some(b) => Err(format!("{done} file diekstrak. {b}")), None => Ok(done) }
 }
 
+/// Jadikan ZIP. Folder ikut beserta isinya; gambar dan video tidak dipadatkan lagi karena percuma.
+pub fn pack(list: &[PathBuf], to: &Path, cancel: &AtomicBool, mut tell: impl FnMut(usize, usize)) -> Result<usize, String> {
+    let io = |e: std::io::Error| crate::why::Cause::from_io(&e).text();
+    let mut all: Vec<(PathBuf, String)> = vec![];
+    for p in list {
+        let base = p.parent().unwrap_or(p);
+        for e in walkdir::WalkDir::new(p).follow_links(false).into_iter().flatten().filter(|e| e.file_type().is_file()) {
+            if let Ok(r) = e.path().strip_prefix(base) { all.push((e.path().into(), r.to_string_lossy().replace('\\', "/"))); }
+        }
+    }
+    if all.is_empty() { return Err("Tidak ada file di dalamnya.".into()); }
+    // Dibuat di luar: kalau namanya sudah dipakai, berhenti di sini dan file lama itu tidak disentuh.
+    let out = std::fs::File::create_new(to).map_err(io)?;
+    let run = || -> Result<usize, String> {
+        let mut z = zip::ZipWriter::new(std::io::BufWriter::new(out));
+        let n = all.len();
+        for (i, (p, name)) in all.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) { return Err("Dihentikan".into()); }
+            tell(i + 1, n);
+            let mut f = std::fs::File::open(p).map_err(|e| format!("{}: {}", p.file_name().unwrap_or_default().to_string_lossy(), io(e)))?;
+            let big = f.metadata().map_or(0, |m| m.len()) >= u32::MAX as u64;
+            let e = crate::rules::ext_of(&name.to_lowercase()).to_string();
+            let done = ["jpg", "jpeg", "png", "mp4", "mkv", "mov", "webm", "mp3", "m4a", "zip", "rar", "7z", "docx", "xlsx", "pptx", "heic", "webp"].contains(&e.as_str());
+            let o = zip::write::SimpleFileOptions::default().large_file(big).compression_method(if done { zip::CompressionMethod::Stored } else { zip::CompressionMethod::Deflated });
+            z.start_file(name.as_str(), o).map_err(|_| "ZIP-nya tidak bisa ditulis.")?;
+            let mut b = vec![0u8; 1 << 17];
+            loop {
+                if cancel.load(Ordering::Relaxed) { return Err("Dihentikan".into()); }
+                let k = f.read(&mut b).map_err(io)?;
+                if k == 0 { break; }
+                z.write_all(&b[..k]).map_err(io)?;
+            }
+        }
+        z.finish().map_err(|_| "ZIP-nya tidak bisa diselesaikan.")?.flush().map_err(io)?;
+        Ok(n)
+    };
+    let r = run();
+    // ZIP setengah jadi tidak ditinggalkan.
+    if r.is_err() { let _ = std::fs::remove_file(to); }
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn zip_bolak_balik() {
+        let d = std::env::temp_dir().join(format!("rapiin_pk_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("isi/dalam")).unwrap();
+        std::fs::write(d.join("isi/dalam/a.txt"), "halo ".repeat(500)).unwrap();
+        std::fs::write(d.join("isi/b.png"), "gambar").unwrap();
+        let (z, stop) = (d.join("isi.zip"), AtomicBool::new(false));
+        assert_eq!(pack(&[d.join("isi")], &z, &stop, |_, _| {}).unwrap(), 2);
+        assert!(pack(&[d.join("isi")], &z, &stop, |_, _| {}).is_err());
+        assert!(z.exists());
+        let to = d.join("keluar");
+        assert_eq!(extract(&z, None, &to, &stop, |_, _| {}).unwrap(), 2);
+        assert_eq!(std::fs::read_to_string(to.join("isi/dalam/a.txt")).unwrap(), "halo ".repeat(500));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
     #[test]
     fn nama_jahat() {
         assert_eq!(safe("../../x.exe"), None);

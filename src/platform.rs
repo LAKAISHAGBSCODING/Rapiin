@@ -170,6 +170,91 @@ mod imp {
         Err(explain(p, c))
     }
 
+    /// Isi gambar Windows sebagai RGBA.
+    unsafe fn pixels(bmp: windows::Win32::Graphics::Gdi::HBITMAP) -> Option<(usize, usize, Vec<u8>)> {
+        use windows::Win32::Graphics::Gdi::*;
+        let mut b = BITMAP::default();
+        let got = GetObjectW(bmp, std::mem::size_of::<BITMAP>() as i32, Some(&mut b as *mut _ as *mut _));
+        let (x, y) = (b.bmWidth, b.bmHeight.abs());
+        if got == 0 || x <= 0 || y <= 0 || x > 1024 || y > 1024 { return None; }
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = x;
+        info.bmiHeader.biHeight = -y;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut px = vec![0u8; (x * y * 4) as usize];
+        let dc = CreateCompatibleDC(None);
+        let n = GetDIBits(dc, bmp, 0, y as u32, Some(px.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
+        let _ = DeleteDC(dc);
+        for c in px.chunks_exact_mut(4) { c.swap(0, 2); }
+        (n != 0).then_some((x as usize, y as usize, px))
+    }
+
+    /// Ikon asli dari dalam program atau file .ico. RGBA premultiplied.
+    fn icon_from(p: &str, n: i32, px: u32) -> Option<(usize, usize, Vec<u8>)> {
+        use windows::Win32::Graphics::Gdi::DeleteObject;
+        use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+        use windows::Win32::UI::Shell::SHDefExtractIconW;
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
+        unsafe {
+            let (w, mut full) = (wide(p.as_ref()), vec![0u16; 1024]);
+            let k = ExpandEnvironmentStringsW(PCWSTR(w.as_ptr()), Some(&mut full)) as usize;
+            if k == 0 || k > full.len() { return None; }
+            if !Path::new(&String::from_utf16_lossy(&full[..k - 1])).is_file() { return None; }
+            let mut h = HICON::default();
+            if SHDefExtractIconW(PCWSTR(full.as_ptr()), n, 0, Some(&mut h), None, px).is_err() || h.is_invalid() { return None; }
+            let mut i = ICONINFO::default();
+            let mut out = None;
+            if GetIconInfo(h, &mut i).is_ok() {
+                out = pixels(i.hbmColor);
+                if let Some((_, _, v)) = &mut out {
+                    // Ikon lama tidak punya data tembus pandang, jadi diambil dari topengnya.
+                    if v.chunks_exact(4).all(|c| c[3] == 0) {
+                        match pixels(i.hbmMask) {
+                            Some((_, _, m)) if m.len() == v.len() => for (c, m) in v.chunks_exact_mut(4).zip(m.chunks_exact(4)) { c[3] = if m[0] == 0 { 255 } else { 0 }; },
+                            _ => for c in v.chunks_exact_mut(4) { c[3] = 255; },
+                        }
+                    }
+                    for c in v.chunks_exact_mut(4) { let a = c[3] as u16; for x in &mut c[..3] { *x = (*x as u16 * a / 255) as u8; } }
+                }
+                let _ = DeleteObject(i.hbmColor);
+                let _ = DeleteObject(i.hbmMask);
+            }
+            let _ = DestroyIcon(h);
+            out.filter(|o| o.2.iter().any(|b| *b != 0))
+        }
+    }
+
+    /// Pintasan di Start Menu: nama dan alamatnya.
+    pub fn shortcuts() -> Vec<(String, PathBuf)> {
+        ["ProgramData", "APPDATA"].iter().filter_map(std::env::var_os).flat_map(|d| walkdir::WalkDir::new(PathBuf::from(d).join("Microsoft\\Windows\\Start Menu\\Programs")).max_depth(4).into_iter().flatten())
+            .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk"))).filter_map(|e| Some((e.path().file_stem()?.to_str()?.to_string(), e.path().to_path_buf()))).collect()
+    }
+
+    /// Cari ikon asli sebuah aplikasi: catatan pemasangnya, catatan Windows Installer, pintasannya, lalu program di foldernya.
+    pub fn app_icon(a: &crate::apps::AppInfo, links: &[(String, PathBuf)], px: u32) -> Option<(usize, usize, Vec<u8>)> {
+        use crate::apps::{alike, icon_spec, packed, split_command};
+        let from = |s: &str| icon_spec(s).and_then(|(p, n)| icon_from(&p, n, px));
+        if let Some(i) = from(&a.icon) { return Some(i); }
+        if let Some(g) = packed(&a.key) {
+            for (root, path) in [(HKEY_LOCAL_MACHINE, "SOFTWARE\\Classes\\Installer\\Products"), (HKEY_CURRENT_USER, "Software\\Microsoft\\Installer\\Products")] {
+                if let Some(i) = open_key(root, &format!("{path}\\{g}"), KEY_WOW64_64KEY).and_then(|k| from(&reg_str(k.0, "ProductIcon"))) { return Some(i); }
+            }
+        }
+        if let Some(l) = links.iter().map(|l| (alike(&a.name, &l.0), l)).filter(|x| x.0 > 0).max_by_key(|x| x.0) {
+            if let Some(i) = thumbnail(&l.1 .1, Look::Icon, px) { return Some(i); }
+        }
+        let un = split_command(&a.uninstall).map(|c| PathBuf::from(c.0)).filter(|p| p.is_absolute() && !p.ends_with("msiexec.exe") && !p.ends_with("rundll32.exe"));
+        let dirs = [(!a.folder.is_empty()).then(|| PathBuf::from(&a.folder)), un.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf)];
+        for d in dirs.into_iter().flatten().filter(|d| d.components().count() > 2) {
+            let best = std::fs::read_dir(&d).into_iter().flatten().flatten().filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")))
+                .filter_map(|e| Some((alike(&a.name, e.path().file_stem()?.to_str()?), e.path()))).filter(|x| x.0 > 0).max_by_key(|x| x.0);
+            if let Some(i) = best.and_then(|b| icon_from(b.1.to_str()?, 0, px)) { return Some(i); }
+        }
+        un.and_then(|p| icon_from(p.to_str()?, 0, px))
+    }
+
     /// Thumbnail dari Windows sendiri (foto, video, PDF, ikon aplikasi). RGBA premultiplied.
     pub fn thumbnail(p: &Path, look: Look, px: u32) -> Option<(usize, usize, Vec<u8>)> {
         use windows::Win32::Foundation::SIZE;
@@ -179,31 +264,10 @@ mod imp {
             let f: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
             let flags = match look { Look::Icon => SIIGBF_ICONONLY, Look::Only => SIIGBF_THUMBNAILONLY, Look::Any => SIIGBF_RESIZETOFIT };
             let bmp = f.GetImage(SIZE { cx: px as i32, cy: px as i32 }, flags).ok()?;
-            let mut b = BITMAP::default();
-            let got = GetObjectW(bmp, std::mem::size_of::<BITMAP>() as i32, Some(&mut b as *mut _ as *mut _));
-            let (x, y) = (b.bmWidth, b.bmHeight.abs());
-            let mut out = None;
-            if got != 0 && x > 0 && y > 0 && x <= 1024 && y <= 1024 {
-                let mut info = BITMAPINFO::default();
-                info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-                info.bmiHeader.biWidth = x;
-                info.bmiHeader.biHeight = -y;
-                info.bmiHeader.biPlanes = 1;
-                info.bmiHeader.biBitCount = 32;
-                let mut px = vec![0u8; (x * y * 4) as usize];
-                let dc = CreateCompatibleDC(None);
-                let n = GetDIBits(dc, bmp, 0, y as u32, Some(px.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
-                let _ = DeleteDC(dc);
-                // Gambar kosong berarti Windows tidak punya thumbnail-nya.
-                if n != 0 && px.iter().any(|b| *b != 0) {
-                    let opaque = px.chunks_exact(4).all(|c| c[3] == 0);
-                    for c in px.chunks_exact_mut(4) {
-                        c.swap(0, 2);
-                        if opaque { c[3] = 255; }
-                    }
-                    out = Some((x as usize, y as usize, px));
-                }
-            }
+            let out = pixels(bmp).filter(|x| x.2.iter().any(|b| *b != 0)).map(|(x, y, mut px)| {
+                if px.chunks_exact(4).all(|c| c[3] == 0) { for c in px.chunks_exact_mut(4) { c[3] = 255; } }
+                (x, y, px)
+            });
             let _ = DeleteObject(bmp);
             out
         }
@@ -232,6 +296,110 @@ mod imp {
         super::aside(move || unsafe {
             ShellExecuteW(HWND::default(), windows::core::w!("open"), PCWSTR(w.as_ptr()), None, None, SW_SHOWNORMAL);
         });
+    }
+
+    /// Taruh daftar file di papan klip, sama seperti Ctrl+C atau Ctrl+X di Explorer.
+    pub fn clip_set(list: &[PathBuf], cut: bool) -> bool {
+        use windows::Win32::System::DataExchange::*;
+        use windows::Win32::System::Memory::*;
+        let mut w: Vec<u16> = list.iter().flat_map(|p| p.as_os_str().encode_wide().chain([0])).collect();
+        w.push(0);
+        // DROPFILES: jarak ke daftar nama, titik jatuh, lalu tanda huruf lebar.
+        let head: [u32; 5] = [20, 0, 0, 0, 1];
+        unsafe fn put(kind: u32, parts: &[&[u8]]) -> bool {
+            let len = parts.iter().map(|p| p.len()).sum();
+            let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, len) else { return false };
+            let mut p = GlobalLock(h) as *mut u8;
+            if p.is_null() { return false; }
+            for x in parts { std::ptr::copy_nonoverlapping(x.as_ptr(), p, x.len()); p = p.add(x.len()); }
+            let _ = GlobalUnlock(h);
+            SetClipboardData(kind, windows::Win32::Foundation::HANDLE(h.0)).is_ok()
+        }
+        unsafe {
+            if OpenClipboard(HWND(OWNER.load(std::sync::atomic::Ordering::Relaxed) as *mut _)).is_err() { return false; }
+            let _ = EmptyClipboard();
+            let bytes = |v: &[u16]| std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2).to_vec();
+            let ok = put(15, &[&head.map(u32::to_le_bytes).concat(), &bytes(&w)]);
+            let k = RegisterClipboardFormatW(windows::core::w!("Preferred DropEffect"));
+            put(k, &[&(if cut { 2u32 } else { 5 }).to_le_bytes()]);
+            let _ = CloseClipboard();
+            ok
+        }
+    }
+
+    /// File di papan klip, dan apakah asalnya dari "potong".
+    pub fn clip_get() -> Option<(Vec<PathBuf>, bool)> {
+        use windows::Win32::System::DataExchange::*;
+        use windows::Win32::System::Memory::*;
+        use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+        unsafe {
+            IsClipboardFormatAvailable(15).ok()?;
+            OpenClipboard(HWND(OWNER.load(std::sync::atomic::Ordering::Relaxed) as *mut _)).ok()?;
+            let r = (|| {
+                let h = HDROP(GetClipboardData(15).ok()?.0);
+                let mut v = vec![];
+                for i in 0..DragQueryFileW(h, u32::MAX, None) {
+                    let mut b = vec![0u16; DragQueryFileW(h, i, None) as usize + 1];
+                    let n = DragQueryFileW(h, i, Some(&mut b)) as usize;
+                    v.push(PathBuf::from(String::from_utf16_lossy(&b[..n])));
+                }
+                let k = RegisterClipboardFormatW(windows::core::w!("Preferred DropEffect"));
+                let cut = GetClipboardData(k).ok().is_some_and(|h| {
+                    let g = windows::Win32::Foundation::HGLOBAL(h.0);
+                    let p = GlobalLock(g) as *const u32;
+                    let x = if p.is_null() { 0 } else { p.read_unaligned() };
+                    let _ = GlobalUnlock(g);
+                    x & 2 != 0 && x & 1 == 0
+                });
+                Some((v, cut))
+            })();
+            let _ = CloseClipboard();
+            r.filter(|r| !r.0.is_empty())
+        }
+    }
+    pub fn clip_clear() {
+        use windows::Win32::System::DataExchange::*;
+        unsafe { if OpenClipboard(HWND(OWNER.load(std::sync::atomic::Ordering::Relaxed) as *mut _)).is_ok() { let _ = EmptyClipboard(); let _ = CloseClipboard(); } }
+    }
+
+    /// Ctrl+V tidak diteruskan kerangka jendelanya kalau isi papan klip bukan teks, jadi tombolnya dibaca langsung.
+    pub fn paste_held() -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        unsafe { GetAsyncKeyState(0x11) < 0 && GetAsyncKeyState(0x56) < 0 }
+    }
+
+    /// Seret file ke aplikasi lain. Berhenti sampai dilepas. Aplikasi tujuan hanya boleh menyalin, tidak memindahkan.
+    pub fn drag_out(list: &[PathBuf]) {
+        use windows::Win32::System::Com::IDataObject;
+        use windows::Win32::System::Ole::DROPEFFECT_COPY;
+        use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+        use windows::Win32::UI::Shell::{BHID_DataObject, ILFree, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, SHParseDisplayName};
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_LBUTTONUP};
+        unsafe {
+            let mut ids = vec![];
+            for p in list {
+                let w = wide(p.as_os_str());
+                let mut id = std::ptr::null_mut();
+                if SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut id, 0, None).is_ok() { ids.push(id as *const _); }
+            }
+            let hwnd = HWND(OWNER.load(std::sync::atomic::Ordering::Relaxed) as *mut _);
+            if !ids.is_empty() {
+                let r = SHCreateShellItemArrayFromIDLists(&ids).and_then(|a| a.BindToHandler::<_, IDataObject>(None, &BHID_DataObject));
+                if let Ok(d) = r {
+                    let _ = ReleaseCapture();
+                    let _ = SHDoDragDrop(hwnd, &d, None, DROPEFFECT_COPY);
+                }
+            }
+            for id in ids { ILFree(Some(id)); }
+            // Pelepasan tombolnya diterima aplikasi tujuan, jadi jendela ini perlu diberi tahu.
+            let _ = PostMessageW(hwnd, WM_LBUTTONUP, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(-1));
+        }
+    }
+
+    /// Pekerja di belakang mengalah pada aplikasi yang sedang dipakai.
+    pub fn gentle() {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
     }
 
     /// Durasi video dalam milidetik
@@ -307,9 +475,10 @@ mod imp {
                         folder = icon.rfind('\\').map(|i| icon[..i].to_string()).unwrap_or_default();
                     }
                 }
-                v.push(crate::apps::AppInfo { name, publisher: reg_str(a.0, "Publisher"), size: reg_u32(a.0, "EstimatedSize") as u64 * 1024, folder, uninstall, last: None });
+                v.push(crate::apps::AppInfo { name, publisher: reg_str(a.0, "Publisher"), size: reg_u32(a.0, "EstimatedSize") as u64 * 1024, folder, uninstall, last: None, icon: reg_str(a.0, "DisplayIcon"), key: s.clone() });
             }
         }
+        v.retain(|a| !crate::apps::ghost(a));
         let used = used_programs();
         crate::apps::attach_last_used(&mut v, &used);
         v
@@ -630,6 +799,13 @@ mod imp {
     }
     pub fn thumbnail(_: &Path, _: Look, _: u32) -> Option<(usize, usize, Vec<u8>)> { None }
     pub fn open(p: &Path) { println!("OPEN {}", p.display()); }
+    static CLIP: std::sync::Mutex<Option<(Vec<PathBuf>, bool)>> = std::sync::Mutex::new(None);
+    pub fn clip_set(v: &[PathBuf], cut: bool) -> bool { *CLIP.lock().unwrap() = Some((v.to_vec(), cut)); true }
+    pub fn clip_get() -> Option<(Vec<PathBuf>, bool)> { CLIP.lock().unwrap().clone() }
+    pub fn clip_clear() { *CLIP.lock().unwrap() = None; }
+    pub fn paste_held() -> bool { false }
+    pub fn gentle() {}
+    pub fn drag_out(v: &[PathBuf]) { println!("DRAG {v:?}"); }
     pub fn known(which: &str) -> Option<PathBuf> {
         let h = PathBuf::from(std::env::var("HOME").ok()?);
         Some(if which == "Roaming" { h.join(".config") } else { h.join(which) })
@@ -643,13 +819,17 @@ mod imp {
     pub fn set_startup(_: bool) -> bool { false }
     pub fn ask(_: &str) -> bool { false }
     pub fn apps() -> Vec<crate::apps::AppInfo> {
+        // Uji: berkas /tmp/copot berarti Figma sudah dicopot.
+        let gone = Path::new("/tmp/copot").exists();
         let now = std::time::SystemTime::now();
         [("Android Studio", "Google LLC", 4_200, Some(3)), ("Cisco Packet Tracer 8.2.2", "Cisco Systems, Inc.", 780, Some(210)), ("Adobe Premiere Pro", "Adobe Inc.", 6_900, Some(64)),
          ("Aplikasi Printer Lama", "Contoh", 320, None), ("Figma", "Figma, Inc.", 410, Some(1))].map(|(n, p, mb, d)| crate::apps::AppInfo {
             name: n.into(), publisher: p.into(), size: mb << 20, folder: String::new(), uninstall: format!("\"C:\\x\\{n}\\un.exe\" /S"),
-            last: d.map(|d| now - std::time::Duration::from_secs(d * 86400)),
-        }).into()
+            last: d.map(|d| now - std::time::Duration::from_secs(d * 86400)), key: n.into(), ..Default::default()
+        }).into_iter().filter(|a| !(gone && a.name == "Figma")).collect()
     }
+    pub fn shortcuts() -> Vec<(String, PathBuf)> { vec![] }
+    pub fn app_icon(_: &crate::apps::AppInfo, _: &[(String, PathBuf)], _: u32) -> Option<(usize, usize, Vec<u8>)> { None }
     pub fn bin_size() -> Option<(u64, u64)> { Some((42, 1_800_000_000)) }
     pub fn empty_bin() {}
     pub fn bin_changed() {}

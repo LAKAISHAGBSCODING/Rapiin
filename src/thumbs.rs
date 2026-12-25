@@ -57,6 +57,7 @@ impl Thumbs {
             let (s, tx, ctx) = (shared.clone(), tx.clone(), ctx.clone());
             std::thread::spawn(move || {
                 let _com = crate::platform::Com::new();
+                crate::platform::gentle();
                 loop {
                     let w = {
                         let mut g = s.0.lock().unwrap();
@@ -108,13 +109,19 @@ impl Thumbs {
 
     pub fn begin(&mut self, ctx: &Context) {
         self.frame += 1;
-        while let Ok((k, img)) = self.rx.try_recv() {
+        // Dicicil: memasang banyak gambar sekaligus membuat satu gambar layar tertahan.
+        for n in 0.. {
+            if n == 5 { ctx.request_repaint(); break; }
+            let Ok((k, img)) = self.rx.try_recv() else { break };
             let t = img.map(|i| ctx.load_texture(&k, i, TextureOptions::LINEAR));
             self.map.insert(k, (t, self.frame));
         }
         if self.map.len() > self.keep {
-            let f = self.frame;
-            self.map.retain(|_, v| v.1 + 2 > f);
+            // Buang seperempat yang paling lama tidak dilihat, supaya menggulir balik tidak memuat ulang semuanya.
+            let mut v: Vec<u64> = self.map.values().map(|v| v.1).collect();
+            v.sort_unstable();
+            let old = v[v.len() / 4].min(self.frame.saturating_sub(2));
+            self.map.retain(|_, v| v.1 > old);
         }
     }
 
@@ -123,6 +130,8 @@ impl Thumbs {
         let px = ((px / 64.0).ceil() as u32 * 64).clamp(64, 384);
         if px != self.px {
             self.px = px;
+            // Paling banyak sekitar 32 MB gambar yang disimpan.
+            self.keep = ((32 << 20) / (px as usize * px as usize * 4)).clamp(96, 800);
             self.map.clear();
         }
     }

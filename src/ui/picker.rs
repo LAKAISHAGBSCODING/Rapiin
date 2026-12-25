@@ -174,7 +174,8 @@ fn folder(ui: &mut Ui, n: &str, sys: bool) -> bool {
     let p = ui.painter();
     if resp.hovered() && !sys { p.rect_filled(r, 9.0, hover()); }
     let c = if sys { muted() } else { ink() };
-    p.text(egui::pos2(r.left() + 10.0, r.center().y), egui::Align2::LEFT_CENTER, if sys { ic::LOCK_SIMPLE } else { fi::FOLDER }, if sys { egui::FontId::proportional(18.0) } else { full(18.0) }, if sys { muted() } else { accent() });
+    if sys { p.text(egui::pos2(r.left() + 10.0, r.center().y), egui::Align2::LEFT_CENTER, ic::LOCK_SIMPLE, egui::FontId::proportional(18.0), muted()); }
+    else { seni::folder(ui, egui::Rect::from_center_size(egui::pos2(r.left() + 19.0, r.center().y), egui::vec2(24.0, 24.0)), side::AMBER); }
     p.text(egui::pos2(r.right() - 10.0, r.center().y), egui::Align2::RIGHT_CENTER, if sys { "" } else { ic::CARET_RIGHT }, egui::FontId::proportional(12.0), muted());
     more::put(ui, p, n, 14.0, c, egui::pos2(r.left() + 38.0, r.center().y - 9.0), r.width() - 66.0);
     if sys { resp.on_hover_text("Folder sistem, tidak bisa jadi tujuan"); return false; }
