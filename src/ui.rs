@@ -22,6 +22,7 @@ mod map;
 mod tidy;
 #[path = "ui/twin.rs"]
 mod twin;
+mod dua;
 #[path = "ui/cari.rs"]
 mod cari;
 #[path = "ui/hp.rs"]
@@ -541,7 +542,7 @@ fn dropdown(ui: &mut Ui, icon: &str, text: &str, on: bool, add: impl FnOnce(&mut
         v.open.weak_bg_fill = hover;
         v.active.weak_bg_fill = fill();
         let c = if on { accent() } else { ink() };
-        ui.menu_button(RichText::new(format!("{icon}  {text}  {}", ic::CARET_DOWN)).color(c), |ui| {
+        ui.menu_button(RichText::new(if text.is_empty() { format!("{icon} {}", ic::CARET_DOWN) } else { format!("{icon}  {text}  {}", ic::CARET_DOWN) }).color(c), |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.set_width(236.0);
             add(ui)
@@ -923,7 +924,7 @@ impl App {
         if !self.stale { return; }
         self.stale = false;
         self.twin_check();
-        if self.data { self.order.clear(); self.more.side.renew(&self.files); }
+        if self.data { self.order.clear(); self.more.side.renew(&self.files); if let Some(p) = self.more.pair.as_mut().and_then(|p| p.pane.as_mut()) { p.stale = true; p.order.clear(); } }
         if std::mem::take(&mut self.data) {
         self.sums.clear();
         (self.all, self.free) = ((0, 0), 0);
@@ -1229,7 +1230,7 @@ impl App {
     }
 
     fn files_tab(&mut self, ui: &mut Ui) {
-        self.tab_bar(ui);
+        if !self.more.barred { self.tab_bar(ui); }
         let id = self.tab_id();
         ui.push_id(id, |ui| self.files_page(ui));
     }
@@ -1239,6 +1240,7 @@ impl App {
     fn glide(&mut self, ctx: &egui::Context) {
         const LONG: f32 = 0.2;
         let (id, at) = (self.tab_id(), self.cfg.tab_on);
+        if self.more.barred { (self.page, self.place, self.slide) = ((id, LONG), at, 0.0); return; }
         if id != self.page.0 {
             // Tab di kanan datang dari kanan. Pertama kali dibuka tidak perlu meluncur.
             self.way = if at < self.place { -1.0 } else { 1.0 };
@@ -1265,13 +1267,16 @@ impl App {
     }
 
     fn files_page(&mut self, ui: &mut Ui) {
+        // Panel sempit: tombolnya cukup lambang.
+        let slim = ui.available_width() < 660.0;
+        let brief = |t: &str| if slim { String::new() } else { t.to_string() };
         ui.horizontal(|ui| {
             let mut ch = false;
             let mut save = false;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let n = (self.show != Show::All) as usize + (self.min_mb > 0.0) as usize + (self.min_age > 0) as usize;
                 let label = if n > 0 { format!("Filter ({n})") } else { "Filter".into() };
-                dropdown(ui, ic::FUNNEL_SIMPLE, &label, n > 0, |ui| {
+                dropdown(ui, ic::FUNNEL_SIMPLE, &brief(&label), n > 0, |ui| {
                     menu_title(ui, "Status");
                     for (s, t) in [(Show::All, "Semua"), (Show::Free, "Bisa dihapus"), (Show::Locked, "Terkunci"), (Show::Selected, "Terpilih")] {
                         if menu_item(ui, "", t, self.show == s) { self.show = s; ch = true; }
@@ -1286,7 +1291,7 @@ impl App {
                     }
                 });
                 let cur = SORTS.iter().find(|x| (x.0, x.1) == self.sort).map_or("Urutan kolom", |x| x.2);
-                dropdown(ui, ic::ARROWS_DOWN_UP, cur, false, |ui| for (k, (a, b, t)) in SORTS.iter().enumerate() {
+                dropdown(ui, ic::ARROWS_DOWN_UP, &brief(cur), false, |ui| for (k, (a, b, t)) in SORTS.iter().enumerate() {
                     if menu_item(ui, "", t, self.sort == (*a, *b)) {
                         self.sort = (*a, *b);
                         self.cfg.sort = k as u8;
@@ -1295,7 +1300,7 @@ impl App {
                     }
                 });
                 let v = VIEWS[(self.cfg.view as usize).min(3)];
-                dropdown(ui, v.0, v.1.strip_prefix("Thumbnail ").map_or(v.1.to_string(), |x| x[..1].to_uppercase() + &x[1..]).as_str(), false, |ui| {
+                dropdown(ui, v.0, &brief(&v.1.strip_prefix("Thumbnail ").map_or(v.1.to_string(), |x| x[..1].to_uppercase() + &x[1..])), false, |ui| {
                     for (k, (i, t)) in VIEWS.iter().enumerate() {
                     if menu_item(ui, i, t, self.cfg.view as usize == k) { self.cfg.view = k as u8; save = true; ui.close_menu(); }
                     }
@@ -1309,7 +1314,7 @@ impl App {
                 let mut cats: Vec<(String, u64)> = self.sums.iter().map(|(k, s)| (k.clone(), s.1)).collect();
                 cats.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 let label = self.cat.clone().unwrap_or_else(|| "Semua kategori".into());
-                dropdown(ui, ic::TAG, &label, self.cat.is_some(), |ui| {
+                dropdown(ui, ic::TAG, &brief(&label), self.cat.is_some(), |ui| {
                     if menu_item(ui, ic::SQUARES_FOUR, "Semua kategori", self.cat.is_none()) { self.cat = None; ch = true; ui.close_menu(); }
                     for (name, size) in &cats {
                         let on = self.cat.as_ref() == Some(name);
@@ -1327,11 +1332,12 @@ impl App {
                     ui.painter().text(r.left_center() + egui::vec2(18.0, 0.0), egui::Align2::CENTER_CENTER, ic::MAGNIFYING_GLASS, egui::FontId::proportional(16.0), muted());
                     let inner = egui::Rect::from_min_max(r.min + egui::vec2(32.0, 7.0), r.max - egui::vec2(if self.search.is_empty() { 8.0 } else { 32.0 }, 5.0));
 let hint = match self.inside.last() { Some(p) => format!("Cari di {}", p.file_name().unwrap_or_default().to_string_lossy()), None => "Cari file atau folder".into() };
-                    let t = ui.put(inner, egui::TextEdit::singleline(&mut self.search).id(egui::Id::new("cari")).frame(false).margin(egui::Margin::ZERO).hint_text(RichText::new(hint).color(muted()))).on_hover_text("Ctrl+F");
+                    let id = egui::Id::new(("cari", self.tab_id()));
+                    let t = ui.put(inner, egui::TextEdit::singleline(&mut self.search).id(id).frame(false).margin(egui::Margin::ZERO).hint_text(RichText::new(hint).color(muted()))).on_hover_text("Ctrl+F");
                     ch |= t.changed();
                     if !self.search.is_empty() {
                         let b = egui::Rect::from_center_size(egui::pos2(r.right() - 18.0, r.center().y), egui::vec2(24.0, 24.0));
-                        let x = ui.interact(b, egui::Id::new("hapus-cari"), egui::Sense::click()).on_hover_text("Kosongkan pencarian (Esc)");
+                        let x = ui.interact(b, ui.id().with("hapus-cari"), egui::Sense::click()).on_hover_text("Kosongkan pencarian (Esc)");
                         ui.painter().text(b.center(), egui::Align2::CENTER_CENTER, fi::X_CIRCLE, full(17.0), if x.hovered() { ink() } else { muted() });
                         if x.clicked() || (t.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape))) { self.search.clear(); ch = true; }
                     }
@@ -1416,7 +1422,7 @@ let hint = match self.inside.last() { Some(p) => format!("Cari di {}", p.file_na
                 let name = |p: &std::path::Path| p.file_name().map_or_else(|| p.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()).chars().take(24).collect::<String>();
                 let up = if self.inside.len() > 1 { name(&self.inside[self.inside.len() - 2]) } else { "Semua folder".into() };
                 let back = ui.add(Button::new(RichText::new(format!("{} {up}", ic::CARET_LEFT)).color(accent())).frame(false)).on_hover_text("Kembali (Esc)");
-                let key = ui.input(|i| i.key_pressed(egui::Key::Escape) || i.pointer.button_pressed(egui::PointerButton::Extra1));
+                let key = !self.more.quiet && ui.input(|i| i.key_pressed(egui::Key::Escape) || i.pointer.button_pressed(egui::PointerButton::Extra1));
                 if back.clicked() || (key && self.confirm.is_none() && !self.more.preview_open()) { self.inside.pop(); self.stale = true; }
                 ui.add(egui::Label::new(bold(name(&p)))).on_hover_text(p.to_string_lossy());
             }
@@ -1426,7 +1432,7 @@ let hint = match self.inside.last() { Some(p) => format!("Cari di {}", p.file_na
                     self.stale = true;
                 }
             }
-            let text = if !self.albums.is_empty() {
+            let text = if slim { format!("{} file, {}", num(self.view.len()), human(self.shown)) } else if !self.albums.is_empty() {
                 format!("{} folder, {} file, {}", num(self.albums.len()), num(self.view.len()), human(self.shown))
             } else if self.view.len() == self.files.len() {
                 format!("{} file, {}. {} bisa dihapus.", num(self.files.len()), human(self.all.1), human(self.free))
@@ -1439,16 +1445,16 @@ let hint = match self.inside.last() { Some(p) => format!("Cari di {}", p.file_na
             ui.label(RichText::new(text).size(13.0).color(muted())).on_hover_text("Klik untuk memilih, klik dua kali untuk membuka, klik kanan untuk pilihan lain");
             if finding { self.deep_bar(ui); }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.media && !finding && self.rx.is_none() && ui.add(Button::new(RichText::new(format!("{} Bersihkan", ic::BROOM)).color(accent())).frame(false)).on_hover_text("Lihat foto dan video di sini satu per satu, hapus atau simpan dengan satu tombol").clicked() {
+                if self.media && !finding && self.rx.is_none() && ui.add(Button::new(RichText::new(format!("{} {}", ic::BROOM, brief("Bersihkan"))).color(accent())).frame(false)).on_hover_text("Lihat foto dan video di sini satu per satu, hapus atau simpan dengan satu tombol").clicked() {
                     let ids = self.view.clone();
                     self.clean_start(&ui.ctx().clone(), &ids, None);
                 }
-                if self.view.len() > 1 && !finding && self.view.len() < self.files.len() && self.rx.is_none() && ui.add(Button::new(RichText::new(format!("{} Cek yang sama", ic::COPY)).color(accent())).frame(false)).on_hover_text("Cari file di sini yang isinya sama persis, walaupun namanya beda. Kalau ada beberapa file yang dipilih, cuma itu yang dibandingkan").clicked() {
+                if self.view.len() > 1 && !finding && self.view.len() < self.files.len() && self.rx.is_none() && ui.add(Button::new(RichText::new(format!("{} {}", ic::COPY, brief("Cek yang sama"))).color(accent())).frame(false)).on_hover_text("Cari file di sini yang isinya sama persis, walaupun namanya beda. Kalau ada beberapa file yang dipilih, cuma itu yang dibandingkan").clicked() {
                     let ids = self.twin_scope();
                     self.twin_start(&ctx, &ids);
                 }
                 let on = self.view.iter().all(|&i| self.files[i].sel);
-                if ui.add(Button::new(RichText::new(if on { "Batal pilih semua" } else { "Pilih semua" }).color(accent())).frame(false)).clicked() {
+                if ui.add(Button::new(if slim { RichText::new(ic::CHECKS).size(17.0) } else { RichText::new(if on { "Batal pilih semua" } else { "Pilih semua" }) }.color(accent())).frame(false)).on_hover_text(if on { "Batal pilih semua" } else { "Pilih semua (Ctrl+A)" }).clicked() {
                     for &i in &self.view { self.files[i].sel = !on; }
                 }
             });
@@ -1481,16 +1487,20 @@ let hint = match self.inside.last() { Some(p) => format!("Cari di {}", p.file_na
         self.thumbs.set_px(38.0 * ui.ctx().pixels_per_point());
         let mut th = std::mem::replace(&mut self.thumbs, Thumbs::new_empty());
         let app = &*self;
+        let slim = ui.available_width() < 660.0;
         card().inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
         ui.set_min_size(ui.available_size());
-        TableBuilder::new(ui).striped(false).drag_to_scroll(false).sense(egui::Sense::click_and_drag()).cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::exact(30.0)).column(Column::exact(42.0)).column(Column::remainder().at_least(220.0).clip(true))
-            .column(Column::initial(95.0).clip(true)).column(Column::initial(80.0)).column(Column::initial(92.0))
-            .column(Column::initial(215.0).clip(true)).column(Column::exact(38.0))
-            .header(30.0, |mut h| {
+        let t = TableBuilder::new(ui).striped(false).drag_to_scroll(false).sense(egui::Sense::click_and_drag()).cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::exact(30.0)).column(Column::exact(42.0)).column(Column::remainder().at_least(if slim { 120.0 } else { 220.0 }).clip(true));
+        // Di panel sempit cukup nama dan ukurannya.
+        let t = if slim { t.column(Column::exact(76.0)) } else {
+            t.column(Column::initial(95.0).clip(true)).column(Column::initial(80.0)).column(Column::initial(92.0)).column(Column::initial(215.0).clip(true))
+        };
+        t.column(Column::exact(38.0)).header(30.0, |mut h| {
                 h.col(|ui| { if tick(ui, all).on_hover_text("Pilih semua yang tampil").clicked() { all = !all; } });
                 h.col(|_| {});
                 for (t, k) in [("Nama", Sort::Name), ("Kategori", Sort::Cat), ("Ukuran", Sort::Size), ("Diubah", Sort::Date), ("Status", Sort::Status)] {
+                    if slim && !matches!(k, Sort::Name | Sort::Size) { continue; }
                     h.col(|ui| {
                         let on = app.sort.0 == k;
                         let t = if on { format!("{t} {}", if app.sort.1 { ic::CARET_UP } else { ic::CARET_DOWN }) } else { t.to_string() };
@@ -1523,13 +1533,15 @@ let hint = match self.inside.last() { Some(p) => format!("Cari di {}", p.file_na
                         None => { ui.add(egui::Label::new(RichText::new(e.dir()).small().color(muted())).truncate()).on_hover_text(e.dir()); }
                     }
                 }); });
-                r.col(|ui| {
+                if !slim { r.col(|ui| {
                     for c in app.marks(e) { let (q, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover()); ui.painter().circle_filled(q.center(), 4.5, c); }
                     ui.add(egui::Label::new(RichText::new(&*e.cat).color(muted())).truncate());
-                });
+                }); }
                 r.col(|ui| { ui.label(human(e.size)); });
-                r.col(|ui| { ui.label(RichText::new(date(e.mtime)).color(muted())); });
-                r.col(|ui| app.status(ui, e));
+                if !slim {
+                    r.col(|ui| { ui.label(RichText::new(date(e.mtime)).color(muted())); });
+                    r.col(|ui| app.status(ui, e));
+                }
                 r.col(|ui| { ui.menu_button(ic::DOTS_THREE, |ui| app.row_menu(ui, i, &mut acts)); });
                 let resp = r.response();
                 app.haul(&resp, || app.these(i));
@@ -1664,7 +1676,10 @@ let hint = match self.inside.last() { Some(p) => format!("Cari di {}", p.file_na
         let kind = self.cat.as_deref().filter(|c| *c != NO_CATEGORY).map_or("file".to_string(), |c| c.to_lowercase());
         let info = format!("{} {kind}, {}", num(a.files.len()), human(a.size));
         let subs = if a.subs > 0 { format!("{} folder di dalamnya", num(a.subs)) } else { a.parent() };
-        if list {
+        if list && w < 560.0 {
+            text(a.name(), 14.5, ink(), true, 100.0, 11.0, w - 112.0);
+            text(info, 12.5, muted(), false, 100.0, 32.0, w - 112.0);
+        } else if list {
             text(a.name(), 14.5, ink(), true, 100.0, 11.0, w - 370.0);
             text(if a.subs > 0 { format!("{}, {subs}", a.parent()) } else { subs }, 12.5, muted(), false, 100.0, 32.0, w - 370.0);
             text(info, 14.0, ink(), false, w - 250.0, 21.0, 145.0);
@@ -1737,17 +1752,21 @@ let hint = match self.inside.last() { Some(p) => format!("Cari di {}", p.file_na
             let g = ui.fonts(|f| f.layout_job(l));
             p.galley(egui::pos2(r.left() + x, r.top() + y), g, c);
         };
-        text(e.name.to_string(), 14.5, ink(), 100.0, 11.0, w - 370.0);
+        let slim = w < 560.0;
+        let room = if slim { w - 130.0 } else { w - 370.0 };
+        text(e.name.to_string(), 14.5, ink(), 100.0, 11.0, room);
         let (note, c) = match (&e.lock, &e.warn) {
             (Some(l), _) => (format!("{} {}", ic::LOCK_SIMPLE, l.reason()), locked()),
             (_, Some(m)) => (format!("{} {m}", ic::WARNING), muted()),
             _ => (e.cat.to_string(), muted()),
         };
-        let mut x = w - 262.0;
+        let mut x = if slim { w - 16.0 } else { w - 262.0 };
         for m in self.marks(e) { p.circle_filled(egui::pos2(r.left() + x, r.center().y), 5.0, m); x -= 13.0; }
-        text(note, 12.5, c, 100.0, 32.0, w - 370.0);
-        text(human(e.size), 14.0, ink(), w - 250.0, 21.0, 145.0);
-        text(date(e.mtime), 14.0, muted(), w - 95.0, 21.0, 90.0);
+        text(if slim { format!("{}, {note}", human(e.size)) } else { note }, 12.5, c, 100.0, 32.0, room);
+        if !slim {
+            text(human(e.size), 14.0, ink(), w - 250.0, 21.0, 145.0);
+            text(date(e.mtime), 14.0, muted(), w - 95.0, 21.0, 90.0);
+        }
         press(ui, &resp);
         self.haul(&resp, || self.these(i));
         if resp.double_clicked() { o.tg.push(i); o.acts.push(Act::Open(e.path())); } else if resp.clicked() { o.tg.push(i); }
@@ -2638,6 +2657,7 @@ impl eframe::App for App {
                 if self.more.since.is_some_and(|t| t.elapsed().as_millis() < 500) { ui.set_opacity(was); }
             }
             match self.tab {
+                Tab::Files | Tab::Phone if self.more.pair.is_some() => self.pair_page(ui),
                 Tab::Files => self.files_tab(ui),
                 Tab::Phone => self.phone_page(ui),
                 Tab::Health => self.health_tab(ui),

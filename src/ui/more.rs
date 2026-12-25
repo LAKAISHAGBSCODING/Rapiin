@@ -150,6 +150,12 @@ pub struct More {
     pub tidied: bool,
     pub scanned: bool,
     pub twin: Option<twin::Twin>,
+    /// Tab kedua yang tampil berdampingan
+    pub pair: Option<dua::Pair>,
+    /// Baris tab sudah digambar
+    pub barred: bool,
+    /// Sedang menggambar panel yang tidak dipakai
+    pub quiet: bool,
     pub twin_for: Option<twin::Spot>,
     pub deep: cari::Deep,
     /// Yang baru diseret keluar; kalau jatuh lagi di sini, abaikan
@@ -203,7 +209,7 @@ pub struct More {
 impl More {
     pub fn new(ctx: &egui::Context) -> Self {
         More {
-            rev: 0, scan_rev: 0, sum: None, picker: None, last_dir: None, player: None, auto: false, screen: false, after: None, clean: None, viewer: None, unpack: None, rename: None, run: None, side: side::Side::new(), take: None, bag: vec![], phone: hp::Phone::new(ctx), wheel: gulir::Wheel::new(), picking: false, picked_at: -1.0, poked: 0, made: vec![], ctx: ctx.clone(), live: None, live_off: false, live_rx: None, live_at: 0.0, live_full: -90.0, live_small: 0.0, held: false, pasted: -1.0, hollow: kosong::Hollow::new(), label: None, map: map::Map::new(), tidy: None, tidied: false, scanned: false, twin: None, twin_for: None, deep: Default::default(), flung: vec![], toast: None, scanning: false, since: None, screen_on: false, wide: false, full_on: false, awake: 0.0, volume: 0.8, mute: false,
+            rev: 0, scan_rev: 0, sum: None, picker: None, last_dir: None, player: None, auto: false, screen: false, after: None, clean: None, viewer: None, unpack: None, rename: None, run: None, side: side::Side::new(), take: None, bag: vec![], phone: hp::Phone::new(ctx), wheel: gulir::Wheel::new(), picking: false, picked_at: -1.0, poked: 0, made: vec![], ctx: ctx.clone(), live: None, live_off: false, live_rx: None, live_at: 0.0, live_full: -90.0, live_small: 0.0, held: false, pasted: -1.0, hollow: kosong::Hollow::new(), label: None, map: map::Map::new(), tidy: None, tidied: false, scanned: false, twin: None, pair: None, barred: false, quiet: false, twin_for: None, deep: Default::default(), flung: vec![], toast: None, scanning: false, since: None, screen_on: false, wide: false, full_on: false, awake: 0.0, volume: 0.8, mute: false,
             hover: None, picked: None, last: None, preview: None, big: Thumbs::large(ctx), text: Default::default(), similar: None,
             sim: false, report_moved: false, heavy: None, heavy_rx: None, heavy_ask: false, heavy_fail: false, apps: None, apps_rx: None, apps_old: false, app_wait: vec![], app_gone: channel(), app_pic: HashMap::new(), app_pic_rx: None, apps_sort: 0,
             apps_q: String::new(), app_ask: None, index_rx: None, hide_low: false, startup: platform::at_startup(),

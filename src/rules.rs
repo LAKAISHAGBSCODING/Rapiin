@@ -389,21 +389,30 @@ pub fn check(f: &Facts, cfg: &Config, sys: &SysPaths) -> Option<Lock> {
     None
 }
 
+fn is_media(ext: &str) -> bool {
+    matches!(ext, "mp4" | "mkv" | "mov" | "avi" | "webm" | "m4v" | "wmv" | "flv" | "3gp" | "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "tif" | "tiff" | "mp3" | "wav" | "m4a" | "aac" | "flac" | "ogg" | "opus" | "wma")
+}
+
+/// Akhiran .ts dipakai kode TypeScript dan juga video. Kode tidak pernah sebesar ini.
+pub fn film_ts(n: &str, size: u64) -> bool { size > 1 << 20 && ext_of(n) == "ts" && !n.ends_with(".d.ts") }
+
 pub fn category_of(n: &str, cfg: &Config) -> String {
-    if let Some(c) = cfg.overrides.get(n) {
+    // Video, foto, dan lagu tidak pernah jadi Kode, di mana pun ditaruh dan apa pun namanya.
+    let media = |c: &str| c == "Kode" && is_media(ext_of(n));
+    if let Some(c) = cfg.overrides.get(n).filter(|c| !media(c)) {
         if c == NO_CATEGORY || cfg.categories.iter().any(|x| &x.name == c) {
             return c.clone();
         }
     }
     let name = n.rsplit('/').next().unwrap_or("");
     // Kata kunci lebih spesifik daripada ekstensi, jadi diperiksa lebih dulu.
-    if let Some(c) = cfg.categories.iter().find(|c| c.words.iter().any(|w| has_word(name, w))) {
+    if let Some(c) = cfg.categories.iter().find(|c| !media(&c.name) && c.words.iter().any(|w| has_word(name, w))) {
         return c.name.clone();
     }
     let ext = ext_of(n);
     cfg.categories
         .iter()
-        .find(|c| !ext.is_empty() && c.exts.iter().any(|e| e == ext))
+        .find(|c| !ext.is_empty() && !media(&c.name) && c.exts.iter().any(|e| e == ext))
         .map(|c| c.name.clone())
         .unwrap_or_else(|| NO_CATEGORY.into())
 }
@@ -441,6 +450,18 @@ mod tests {
     }
     fn is_sys(p: &str) -> bool {
         matches!(lock(p, &Config::default()), Some(Lock::System(_)))
+    }
+
+    #[test]
+    fn video_di_folder_kode_tetap_video() {
+        let mut c = Config::default();
+        let p = "c:/kuliah/coding/python/project cyber security/file/latihan.mp4";
+        assert_eq!(category_of(p, &c), "Video");
+        c.overrides.insert(p.into(), "Kode".into());
+        c.categories.iter_mut().find(|x| x.name == "Kode").unwrap().words.push("latihan".into());
+        assert_eq!(category_of(p, &c), "Video");
+        assert_eq!(category_of("c:/a/latihan.py", &c), "Kode");
+        assert!(film_ts("c:/a/rekaman.ts", 37 << 20) && !film_ts("c:/a/app.ts", 40_000));
     }
 
     #[test]

@@ -40,6 +40,7 @@ struct Shared {
 }
 
 pub struct Thumbs {
+    pub hold: bool,
     shared: Arc<(Mutex<Shared>, Condvar)>,
     rx: Receiver<(String, Option<ColorImage>)>,
     map: HashMap<String, (Option<TextureHandle>, u64)>,
@@ -89,12 +90,12 @@ impl Thumbs {
                 }
             });
         }
-        Thumbs { shared, rx, map: HashMap::new(), want: vec![], frame: 0, px: 64, keep: 96 }
+        Thumbs { shared, rx, map: HashMap::new(), want: vec![], hold: false, frame: 0, px: 64, keep: 96 }
     }
 
     /// Pengganti sementara saat isinya sedang dipinjam.
     pub fn new_empty() -> Self {
-        Thumbs { shared: Default::default(), rx: channel().1, map: HashMap::new(), want: vec![], frame: 0, px: 64, keep: 96 }
+        Thumbs { shared: Default::default(), rx: channel().1, map: HashMap::new(), want: vec![], hold: false, frame: 0, px: 64, keep: 96 }
     }
 
     /// Untuk pratinjau: sedikit gambar, tapi besar.
@@ -128,7 +129,8 @@ impl Thumbs {
     /// Ukuran gambar mengikuti ukuran di layar, dibulatkan ke kelipatan 64.
     pub fn set_px(&mut self, px: f32) {
         let px = ((px / 64.0).ceil() as u32 * 64).clamp(64, 384);
-        if px != self.px {
+        // Dua panel dengan ukuran berbeda berbagi gambar yang lebih besar, supaya tidak saling membuang.
+        if px != self.px && !(self.hold && px < self.px) {
             self.px = px;
             // Paling banyak sekitar 32 MB gambar yang disimpan.
             self.keep = ((32 << 20) / (px as usize * px as usize * 4)).clamp(96, 800);

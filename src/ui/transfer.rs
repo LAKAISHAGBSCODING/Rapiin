@@ -8,8 +8,15 @@ use egui::DragAndDrop;
 use std::collections::HashSet;
 use std::path::Path;
 
-/// Yang sedang diseret.
-pub struct Haul(pub Vec<PathBuf>);
+/// Yang sedang diseret, dan tab asalnya.
+pub struct Haul(pub Vec<PathBuf>, pub u64);
+/// Yang diseret dari tab HP.
+pub struct Carry(pub Vec<crate::hp::Thing>, pub u64);
+
+/// Tab asal dari yang sedang diseret.
+pub fn carried(ctx: &egui::Context) -> Option<u64> {
+    DragAndDrop::payload::<Haul>(ctx).map(|h| h.1).or_else(|| DragAndDrop::payload::<Carry>(ctx).map(|h| h.1))
+}
 
 pub struct Shift {
     cut: bool,
@@ -23,7 +30,7 @@ pub struct Shift {
 
 /// Tandai tempat ini sebagai tujuan. true saat barangnya dilepas di sini.
 pub fn landing(ui: &Ui, r: egui::Rect) -> bool {
-    if !DragAndDrop::has_payload_of_type::<Haul>(ui.ctx()) || !ui.rect_contains_pointer(r) { return false; }
+    if carried(ui.ctx()).is_none() || !ui.rect_contains_pointer(r) { return false; }
     ui.painter().rect_stroke(r, 10.0, egui::Stroke::new(2.0_f32, accent()), egui::StrokeKind::Inside);
     let a = accent();
     ui.painter().rect_filled(r, 10.0, Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), 40));
@@ -68,7 +75,7 @@ impl App {
 
     /// Mulai menyeret begitu mouse digerakkan dengan tombol ditahan.
     pub fn haul(&self, r: &egui::Response, what: impl FnOnce() -> Vec<PathBuf>) {
-        if r.drag_started_by(egui::PointerButton::Primary) && !self.deleting { DragAndDrop::set_payload(&r.ctx, Haul(what())); }
+        if r.drag_started_by(egui::PointerButton::Primary) && !self.deleting { DragAndDrop::set_payload(&r.ctx, Haul(what(), self.tab_id())); }
     }
 
     pub fn here(&self) -> Option<PathBuf> {
@@ -242,7 +249,7 @@ impl App {
         c.tagged = std::mem::take(&mut c.tagged).into_iter().map(|(k, v)| (fix(&k).unwrap_or(k), v)).collect();
         c.in_use_files = std::mem::take(&mut c.in_use_files).into_iter().map(|k| fix(&k).unwrap_or(k)).collect();
         for p in &mut c.pins { if let Some(t) = up(Path::new(&*p)) { *p = t.to_string_lossy().into_owned(); } }
-        for p in &mut self.inside { if let Some(t) = up(p) { *p = t.into(); } }
+        for p in self.inside.iter_mut().chain(self.more.pair.iter_mut().filter_map(|x| x.pane.as_mut()).flat_map(|x| x.inside.iter_mut())) { if let Some(t) = up(p) { *p = t.into(); } }
         (self.dups, self.more.similar, self.more.last) = (None, None, None);
         (self.stale, self.data) = (true, true);
         self.save();
@@ -306,9 +313,11 @@ impl App {
         if !dropped.is_empty() && !own {
             match self.here() { Some(d) => self.shift(ctx, dropped.into_iter().map(|p| (p, d.clone())).collect(), false), None => self.say("Buka folder tujuannya dulu, baru jatuhkan filenya di sini") }
         }
-        let Some(h) = DragAndDrop::payload::<Haul>(ctx) else { return };
+        // Dari HP: hanya bisa dilepas di dalam Rapiin.
+        let phone = DragAndDrop::payload::<Carry>(ctx);
+        let Some(h) = DragAndDrop::payload::<Haul>(ctx).or_else(|| phone.as_ref().map(|c| Arc::new(Haul(c.0.iter().map(|x| PathBuf::from(&x.name)).collect(), c.1)))) else { return };
         let Some(p) = ctx.input(|i| i.pointer.latest_pos()) else { return };
-        if !ctx.screen_rect().contains(p) {
+        if phone.is_none() && !ctx.screen_rect().contains(p) {
             DragAndDrop::clear_payload(ctx);
             ctx.stop_dragging();
             self.more.flung = h.0.clone();
@@ -327,6 +336,8 @@ impl App {
 
     /// Barang dilepas di folder. Tahan Ctrl untuk menyalin.
     pub fn land(&mut self, ctx: &egui::Context, d: PathBuf) {
+        // Dicek dulu jenisnya: egui membuang barangnya kalau diambil dengan jenis yang salah.
+        if let Some(c) = DragAndDrop::payload::<Carry>(ctx) { DragAndDrop::clear_payload(ctx); return self.phone_take(c.0.clone(), d, false); }
         let Some(h) = DragAndDrop::take_payload::<Haul>(ctx) else { return };
         let copy = ctx.input(|i| i.modifiers.command);
         self.shift(ctx, h.0.iter().map(|p| (p.clone(), d.clone())).collect(), !copy);

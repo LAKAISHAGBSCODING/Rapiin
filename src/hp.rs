@@ -54,6 +54,8 @@ impl Link {
         std::thread::spawn(move || {
             let _com = crate::platform::Com::new();
             let (mut mark, mut drives) = (None, None);
+            // HP yang ruangnya belum terbaca, misalnya karena masih terkunci saat dicolok.
+            let mut lack: Vec<(Thing, u32)> = vec![];
             loop {
                 // Yang diperiksa rutin cuma daftar sambungan USB, jadi hampir tanpa beban.
                 let (m, d) = (crate::platform::phone_mark(), crate::platform::drive_mark());
@@ -64,8 +66,13 @@ impl Link {
                     let v = crate::platform::phones();
                     if out.send(Tell::Phones(v.clone())).is_err() { return; }
                     ctx.request_repaint();
-                    for x in v { if let Some((a, b)) = crate::platform::phone_space(&x.key) { let _ = out.send(Tell::Space(x.name, a, b)); ctx.request_repaint(); } }
+                    lack = v.into_iter().map(|x| (x, 0)).collect();
                 }
+                lack.retain_mut(|(x, n)| {
+                    *n += 1;
+                    if let Some((a, b)) = crate::platform::phone_space(&x.key) { let _ = out.send(Tell::Space(x.name.clone(), a, b)); ctx.request_repaint(); return false; }
+                    *n < 30
+                });
                 if drives.replace(d).is_some_and(|x| x != d) { let _ = out.send(Tell::Drives); ctx.request_repaint(); }
                 let t = match ask.recv_timeout(Duration::from_millis(2000)) {
                     Ok(Ask::List(n, k)) => Tell::List(n, crate::platform::phone_list(&k).map(sorted)),
@@ -193,36 +200,171 @@ impl Fetch {
     pub fn arrived(&self) -> u64 { local(&self.place).1 }
 }
 
+/// Gambar kecil sedang diminta: pembacaan isi HP mengalah dulu, karena HP hanya melayani satu permintaan dalam satu waktu.
+static HUNGRY: AtomicBool = AtomicBool::new(false);
+
 /// Mengumpulkan semua file di HP, folder demi folder. rx tertutup berarti selesai.
-pub struct Scan { pub rx: Receiver<Vec<Thing>>, stop: Arc<AtomicBool> }
+/// `whole` hanya true kalau dibaca sampai habis dan HP-nya masih menjawab, supaya HP yang tercabut di tengah jalan tidak dikira kosong.
+pub struct Scan { pub rx: Receiver<(Arc<str>, Vec<Thing>)>, pub whole: Arc<AtomicBool>, stop: Arc<AtomicBool> }
 impl Drop for Scan { fn drop(&mut self) { self.stop.store(true, Ordering::Relaxed); } }
 
 impl Scan {
-    pub fn start(ctx: &Context, phone: &Thing) -> Scan {
-        let ((tx, rx), stop) = (channel(), Arc::new(AtomicBool::new(false)));
-        let (ctx, root, s) = (ctx.clone(), phone.key.clone(), stop.clone());
+    /// Seluruh HP, atau satu folder saja kalau `part` berisi tempatnya.
+    pub fn start(ctx: &Context, root: Key, part: Option<String>) -> Scan {
+        let ((tx, rx), stop, whole) = (channel(), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (ctx, s, w) = (ctx.clone(), stop.clone(), whole.clone());
         std::thread::spawn(move || {
             let _com = crate::platform::Com::new();
             crate::platform::gentle();
-            let mut todo: Vec<(Key, String, usize)> = vec![];
-            for x in crate::platform::phone_list(&root).unwrap_or_default().into_iter().filter(|x| x.dir) { todo.push((x.key, String::new(), 0)); }
-            let mut n = 0;
-            while let Some((k, at, deep)) = todo.pop() {
-                if s.load(Ordering::Relaxed) || n > 100_000 { return; }
-                let Ok(v) = crate::platform::phone_list(&k) else { continue };
-                let (dirs, files): (Vec<_>, Vec<_>) = v.into_iter().partition(|x| x.dir);
-                let mut dirs: Vec<(Key, String, usize)> = dirs.into_iter().map(|x| (x.key, format!("{at}/{}", x.name.to_lowercase()), deep + 1)).filter(|x| worth(&x.1) && x.2 < 10).collect();
+            let mut todo: Vec<(Key, String, usize, Arc<str>)> = vec![];
+            match part {
+                Some(p) => { let (store, at) = p.split_once('/').map_or((p.clone(), String::new()), |(a, b)| (a.into(), format!("/{b}"))); let deep = at.matches('/').count(); todo.push((root.clone(), at, deep, store.into())); }
+                None => for x in crate::platform::phone_list(&root).unwrap_or_default().into_iter().filter(|x| x.dir) { todo.push((x.key, String::new(), 0, x.name.to_lowercase().into())); }
+            }
+            let (mut n, mut bad, mut good) = (0, 0, 0);
+            while let Some((k, at, deep, store)) = todo.pop() {
+                for _ in 0..30 { if !HUNGRY.load(Ordering::Relaxed) || s.load(Ordering::Relaxed) { break; } std::thread::sleep(Duration::from_millis(50)); }
+                if s.load(Ordering::Relaxed) || n > 200_000 { return; }
+                let place: Arc<str> = format!("{store}{at}").into();
+                let (mut dirs, mut files) = (vec![], vec![]);
+                // Folder besar dikirim sedikit demi sedikit supaya isinya langsung kelihatan.
+                let r = crate::platform::phone_walk(&k, &mut |x| {
+                    if x.dir { let p = format!("{at}/{}", x.name.to_lowercase()); if worth(&p) && deep < 9 { dirs.push((x.key, p, deep + 1, store.clone())); } }
+                    else if !x.name.starts_with('.') {
+                        n += 1;
+                        files.push(x);
+                        if files.len() >= 200 { if tx.send((place.clone(), std::mem::take(&mut files))).is_err() { return false; } ctx.request_repaint(); }
+                    }
+                    !s.load(Ordering::Relaxed)
+                });
+                if r.is_ok() { good += 1; } else { bad += 1; }
                 // Yang paling penting diambil terakhir dari tumpukan, jadi ditaruh paling akhir.
                 dirs.sort_by_key(|x| std::cmp::Reverse(first(&x.1)));
                 todo.extend(dirs);
-                n += files.len();
-                let files: Vec<Thing> = files.into_iter().filter(|x| !x.name.starts_with('.')).collect();
-                if !files.is_empty() { if tx.send(files).is_err() { return; } ctx.request_repaint(); }
+                if !files.is_empty() { if tx.send((place, files)).is_err() { return; } ctx.request_repaint(); }
             }
+            w.store(good > bad && crate::platform::phone_list(&root).is_ok_and(|v| !v.is_empty()), Ordering::Release);
+            drop(tx);
+            ctx.request_repaint();
         });
-        Scan { rx, stop }
+        Scan { rx, whole, stop }
     }
 }
+
+/// Tempat menyimpan catatan isi HP dan gambar kecilnya, supaya pembukaan berikutnya langsung tampil.
+fn shelf() -> Option<PathBuf> { Some(crate::platform::known("Local")?.join("Rapiin").join("hp")) }
+fn hex(b: &[u8]) -> String { blake3::hash(b).to_hex()[..32].to_string() }
+
+/// Jumlah file dan ukurannya, per jenis menurut urutan KINDS.
+pub type Sums = [(usize, u64); KINDS.len()];
+pub const KINDS: [&str; 8] = ["Foto", "Video", "Screenshot", "Audio", "Dokumen", "Aplikasi", "Arsip", "Lainnya"];
+pub fn slot(k: &str) -> usize { KINDS.iter().position(|x| *x == k).unwrap_or(KINDS.len() - 1) }
+
+/// Catatan semua file di HP: tempatnya, dan isi tiap folder beserta folder di dalamnya.
+#[derive(Default, Clone)]
+pub struct Book { pub all: Vec<Thing>, place: HashMap<Key, Arc<str>>, sums: HashMap<String, Sums> }
+
+impl Book {
+    pub fn add(&mut self, at: Arc<str>, v: Vec<Thing>) {
+        let mut t = Sums::default();
+        for x in &v { let a = &mut t[slot(kind(&x.name))]; a.0 += 1; a.1 += x.size; self.place.insert(x.key.clone(), at.clone()); }
+        self.all.extend(v);
+        let mut p: &str = &at;
+        loop {
+            let s = self.sums.entry(p.to_string()).or_default();
+            for (a, b) in s.iter_mut().zip(&t) { a.0 += b.0; a.1 += b.1; }
+            if p.is_empty() { return; }
+            p = p.rfind('/').map_or("", |i| &p[..i]);
+        }
+    }
+    /// Dari catatan pembukaan sebelumnya. Hanya untuk ditampilkan; sebelum dipakai dicocokkan dulu dengan isi HP sekarang.
+    pub fn open(phone: &Key) -> Option<Book> {
+        let raw = std::fs::read(shelf()?.join(hex(phone))).ok()?;
+        let mut d = vec![];
+        std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(&raw[..]), &mut d).ok()?;
+        let mut r = Bits(&d);
+        if r.num()? != 1 { return None; }
+        let mut b = Book::default();
+        while !r.0.is_empty() {
+            let (place, home): (Arc<str>, Key) = (std::str::from_utf8(r.bytes()?).ok()?.into(), Arc::new(r.bytes()?.to_vec()));
+            let mut v = vec![];
+            for _ in 0..r.num()? {
+                let (same, rest) = (r.num()? as usize, r.bytes()?);
+                let mut key = home.get(..same)?.to_vec();
+                key.extend_from_slice(rest);
+                let name = std::str::from_utf8(r.bytes()?).ok()?.to_string();
+                let (size, t) = (r.num()?, r.num()?);
+                v.push(Thing { key: Arc::new(key), home: home.clone(), name, dir: false, size, mtime: (t > 0).then(|| SystemTime::UNIX_EPOCH + Duration::from_millis(t)) });
+            }
+            b.add(place, v);
+        }
+        (!b.all.is_empty()).then_some(b)
+    }
+    pub fn save(&self, phone: &Key) {
+        let (b, phone) = (self.clone(), phone.clone());
+        std::thread::spawn(move || {
+            crate::platform::gentle();
+            let mut m: HashMap<(Arc<str>, Key), Vec<&Thing>> = HashMap::new();
+            for x in &b.all { if let Some(p) = b.place.get(&x.key) { m.entry((p.clone(), x.home.clone())).or_default().push(x); } }
+            let mut o = 1u64.to_le_bytes().to_vec();
+            fn put(o: &mut Vec<u8>, b: &[u8]) { o.extend((b.len() as u64).to_le_bytes()); o.extend(b); }
+            for ((p, home), v) in m {
+                put(&mut o, p.as_bytes());
+                put(&mut o, &home);
+                o.extend((v.len() as u64).to_le_bytes());
+                for x in v {
+                    let same = x.key.iter().zip(home.iter()).take_while(|(a, b)| a == b).count();
+                    o.extend((same as u64).to_le_bytes());
+                    put(&mut o, &x.key[same..]);
+                    put(&mut o, x.name.as_bytes());
+                    o.extend(x.size.to_le_bytes());
+                    o.extend(x.mtime.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64).to_le_bytes());
+                }
+            }
+            let mut z = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::fast());
+            let Some(d) = shelf() else { return };
+            if std::io::Write::write_all(&mut z, &o).is_err() || std::fs::create_dir_all(&d).is_err() { return; }
+            let (Ok(z), to) = (z.finish(), d.join(hex(&phone))) else { return };
+            let tmp = to.with_extension("baru");
+            if std::fs::write(&tmp, z).is_ok() { let _ = std::fs::rename(&tmp, &to); }
+        });
+    }
+    /// File yang sama di catatan ini, yang penunjuknya berasal dari catatan `old`.
+    pub fn same(&self, old: &Book, v: &[Thing]) -> Option<Vec<Thing>> {
+        let want: std::collections::HashSet<(&str, &str)> = v.iter().map(|x| Some((&**old.place.get(&x.key)?, x.name.as_str()))).collect::<Option<_>>()?;
+        let have: Vec<Thing> = self.all.iter().filter(|x| self.place.get(&x.key).is_some_and(|p| want.contains(&(&**p, x.name.as_str())))).cloned().collect();
+        (have.len() == v.len()).then_some(have)
+    }
+    /// Satu folder dibaca ulang: isinya yang lama diganti.
+    pub fn swap(&mut self, at: &str, new: Book) {
+        self.forget(&Default::default(), &[at.to_string()]);
+        let mut place = new.place;
+        for x in new.all { if let Some(p) = place.remove(&x.key) { self.add(p, vec![x]); } }
+    }
+    pub fn sums(&self, at: &str) -> Option<&Sums> { self.sums.get(at) }
+    /// Semua file sejenis di dalam sebuah folder, sampai ke folder terdalam.
+    pub fn under(&self, at: &str, k: &str) -> Vec<Thing> {
+        self.all.iter().filter(|x| kind(&x.name) == k && self.place.get(&x.key).is_some_and(|p| within(p, at))).cloned().collect()
+    }
+    /// Buang yang sudah tidak ada di HP, lalu hitung ulang.
+    pub fn forget(&mut self, gone: &std::collections::HashSet<Key>, dirs: &[String]) {
+        let old = std::mem::take(self);
+        let mut m: HashMap<Arc<str>, Vec<Thing>> = HashMap::new();
+        for x in old.all {
+            let Some(p) = old.place.get(&x.key) else { continue };
+            if !gone.contains(&x.key) && !dirs.iter().any(|d| within(p, d)) { m.entry(p.clone()).or_default().push(x); }
+        }
+        for (p, v) in m { self.add(p, v); }
+    }
+}
+
+struct Bits<'a>(&'a [u8]);
+impl<'a> Bits<'a> {
+    fn num(&mut self) -> Option<u64> { let (a, b) = self.0.split_first_chunk::<8>()?; self.0 = b; Some(u64::from_le_bytes(*a)) }
+    fn bytes(&mut self) -> Option<&'a [u8]> { let n = self.num()? as usize; if n > self.0.len() { return None; } let (a, b) = self.0.split_at(n); self.0 = b; Some(a) }
+}
+
+fn within(p: &str, at: &str) -> bool { p == at || (p.starts_with(at) && p.as_bytes().get(at.len()) == Some(&b'/')) }
 
 /// Folder yang layak dibaca. Data aplikasi tertutup bagi komputer, kecuali media seperti kiriman WhatsApp.
 fn worth(p: &str) -> bool {
@@ -252,42 +394,80 @@ pub fn kind(name: &str) -> &'static str {
 pub struct Pics {
     map: HashMap<Key, (Option<TextureHandle>, u64)>,
     frame: u64,
-    want: Vec<Key>,
-    q: Arc<(Mutex<Vec<Key>>, Condvar)>,
+    want: Vec<Want>,
+    q: Arc<(Mutex<Vec<Want>>, Condvar)>,
     rx: Receiver<(Key, Option<ColorImage>)>,
+}
+/// Penunjuk, nama simpanan di laptop, dan apakah ini video
+type Want = (Key, Option<String>, bool);
+
+/// Simpanan gambar kecil dibatasi, yang paling lama dibuang duluan.
+fn trim(d: &Path) {
+    let mut v: Vec<(SystemTime, u64, PathBuf)> = std::fs::read_dir(d).into_iter().flatten().flatten().filter_map(|e| { let m = e.metadata().ok()?; Some((m.modified().ok()?, m.len(), e.path())) }).collect();
+    let mut all: u64 = v.iter().map(|x| x.1).sum();
+    if all < 80 << 20 { return; }
+    v.sort();
+    for (_, n, p) in v { if all < 60 << 20 { return; } if std::fs::remove_file(p).is_ok() { all -= n; } }
 }
 
 impl Pics {
     pub fn new(ctx: &Context) -> Pics {
-        let q: Arc<(Mutex<Vec<Key>>, Condvar)> = Default::default();
+        let q: Arc<(Mutex<Vec<Want>>, Condvar)> = Default::default();
         let (tx, rx) = channel();
         let (g, ctx) = (q.clone(), ctx.clone());
         std::thread::spawn(move || {
             let _com = crate::platform::Com::new();
             crate::platform::gentle();
+            let shelf = shelf().map(|d| d.join("kecil")).filter(|d| std::fs::create_dir_all(d).is_ok());
+            if let Some(d) = &shelf { trim(d); }
+            // Banyak HP tidak pernah memberi gambar kecil untuk video. Kalau sudah belasan kali gagal, berhenti bertanya.
+            let mut dry = 0;
             loop {
-                let k = {
+                let (k, id, film) = {
                     let mut v = g.0.lock().unwrap();
                     loop {
                         if let Some(k) = v.pop() { break k; }
+                        HUNGRY.store(false, Ordering::Relaxed);
                         let (h, t) = g.1.wait_timeout(v, Duration::from_millis(500)).unwrap();
                         v = h;
                         if t.timed_out() { drop(v); crate::platform::pump(); v = g.0.lock().unwrap(); }
                     }
                 };
-                let i = crate::platform::phone_thumb(&k, 224).map(|(w, h, b)| ColorImage::from_rgba_premultiplied([w, h], &b));
+                let file = shelf.as_ref().zip(id).map(|(d, id)| d.join(id));
+                let mut i = file.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| image::load_from_memory_with_format(&b, image::ImageFormat::Jpeg).ok()).map(|i| { let i = i.to_rgba8(); ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], &i) });
+                if i.is_none() && !(film && dry >= 12) {
+                    HUNGRY.store(true, Ordering::Relaxed);
+                    let got = crate::platform::phone_thumb(&k, 224);
+                    if film { dry = if got.is_some() { 0 } else { dry + 1 }; }
+                    i = got.map(|(w, h, b)| {
+                        // Yang tembus pandang tidak disimpan, karena JPEG tidak bisa.
+                        if let Some(p) = file.filter(|_| b.chunks_exact(4).all(|c| c[3] == 255)) {
+                            let rgb: Vec<u8> = b.chunks_exact(4).flat_map(|c| [c[0], c[1], c[2]]).collect();
+                            let mut o = vec![];
+                            if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut o, 82).encode(&rgb, w as u32, h as u32, image::ExtendedColorType::Rgb8).is_ok() { let _ = std::fs::write(p, o); }
+                        }
+                        ColorImage::from_rgba_premultiplied([w, h], &b)
+                    });
+                }
                 if tx.send((k, i)).is_err() { return; }
                 ctx.request_repaint();
             }
         });
         Pics { map: HashMap::new(), frame: 0, want: vec![], q, rx }
     }
-    pub fn get(&mut self, k: &Key) -> Option<TextureHandle> {
-        match self.map.get_mut(k) { Some(t) => { t.1 = self.frame; t.0.clone() } None => { self.want.push(k.clone()); None } }
+    pub fn get(&mut self, x: &Thing) -> Option<TextureHandle> {
+        match self.map.get_mut(&x.key) {
+            Some(t) => { t.1 = self.frame; t.0.clone() }
+            None => {
+                let t = x.mtime.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_millis());
+                self.want.push((x.key.clone(), t.filter(|_| x.size > 0).map(|t| hex(format!("{}|{}|{t}", x.name, x.size).as_bytes())), kind(&x.name) == "Video"));
+                None
+            }
+        }
     }
     /// Dipanggil setelah daftarnya digambar: antrean diganti dengan yang masih terlihat.
     pub fn end(&mut self, ctx: &Context, rest: bool) {
-        for (k, i) in self.rx.try_iter().take(5) { let t = i.map(|i| ctx.load_texture("hp", i, TextureOptions::LINEAR)); self.map.insert(k, (t, self.frame)); }
+        for (k, i) in self.rx.try_iter().take(12) { let t = i.map(|i| ctx.load_texture("hp", i, TextureOptions::LINEAR)); self.map.insert(k, (t, self.frame)); }
         self.frame += 1;
         if self.map.len() > 260 {
             let mut v: Vec<u64> = self.map.values().map(|v| v.1).collect();
@@ -298,7 +478,7 @@ impl Pics {
         let mut w = std::mem::take(&mut self.want);
         if rest { w.clear(); }
         w.reverse();
-        w.retain(|k| !self.map.contains_key(k));
+        w.retain(|k| !self.map.contains_key(&k.0));
         let go = !w.is_empty();
         *self.q.0.lock().unwrap() = w;
         if go { self.q.1.notify_one(); }
@@ -322,6 +502,47 @@ pub fn portable(parsing: &str) -> bool {
 mod tests {
     use super::*;
     #[cfg(unix)]
+    #[test]
+    fn book_survives_saving() {
+        let home: Key = Arc::new(b"C/hp/dcim".to_vec());
+        let phone: Key = Arc::new(format!("tes-{}", std::process::id()).into_bytes());
+        let t = |n: &str| Thing { key: Arc::new(format!("C/hp/dcim/{n}").into_bytes()), home: home.clone(), name: n.into(), dir: false, size: 7, mtime: Some(SystemTime::UNIX_EPOCH + Duration::from_millis(1234)) };
+        let mut b = Book::default();
+        b.add("hp/dcim".into(), vec![t("a.mp4"), t("b.jpg")]);
+        b.save(&phone);
+        let mut got = None;
+        for _ in 0..100 { got = Book::open(&phone); if got.is_some() { break; } std::thread::sleep(Duration::from_millis(20)); }
+        let g = got.unwrap();
+        assert_eq!(g.sums("hp"), b.sums("hp"));
+        let mut n: Vec<_> = g.all.iter().map(|x| (x.key.clone(), x.name.clone(), x.mtime)).collect();
+        n.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(n[0], (t("a.mp4").key, "a.mp4".into(), t("a.mp4").mtime));
+        // Penunjuknya berganti setelah HP dicolok ulang: yang dipakai harus yang baru.
+        let mut new = Book::default();
+        new.add("hp/dcim".into(), vec![Thing { key: Arc::new(b"lain".to_vec()), ..t("a.mp4") }]);
+        assert_eq!(new.same(&g, &[t("a.mp4")]).unwrap()[0].key.as_slice(), b"lain");
+        assert!(new.same(&g, &[t("b.jpg")]).is_none());
+        let _ = std::fs::remove_file(shelf().unwrap().join(hex(&phone)));
+    }
+
+    #[test]
+    fn book_counts_nested_folders() {
+        let t = |n: &str| Thing { key: Arc::new(n.as_bytes().to_vec()), home: Default::default(), name: n.rsplit('/').next().unwrap().into(), dir: false, size: 10, mtime: None };
+        let mut b = Book::default();
+        b.add("hp/dcim/camera".into(), vec![t("a.mp4"), t("b.jpg")]);
+        b.add("hp/dcim2".into(), vec![t("c.mp4")]);
+        b.add("hp/dcim".into(), vec![t("d.mp4")]);
+        let v = slot("Video");
+        assert_eq!((b.sums("hp").unwrap()[v], b.sums("hp/dcim").unwrap()[v], b.sums("").unwrap()[v].0), ((3, 30), (2, 20), 3));
+        // Foto tidak ikut, dan folder yang namanya mirip juga tidak.
+        let mut n: Vec<String> = b.under("hp/dcim", "Video").into_iter().map(|x| x.name).collect();
+        n.sort();
+        assert_eq!(n, ["a.mp4", "d.mp4"]);
+        b.forget(&[t("d.mp4").key].into_iter().collect(), &["hp/dcim/camera".into()]);
+        assert!(b.sums("hp/dcim").is_none());
+        assert_eq!(b.all.len(), 1);
+    }
+
     #[test]
     fn pindah_dicocokkan_dulu() {
         use std::fs;

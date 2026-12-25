@@ -101,6 +101,7 @@ pub fn classify(e: &mut Entry, cfg: &Config, sys: &SysPaths) {
     e.lock = check(&f, cfg, sys);
     e.warn = if e.lock.is_some() { None } else { caution(&f, cfg).map(|c| intern(&c.1)) };
     e.cat = intern(&category_of(&n, cfg));
+    if &*e.cat == "Kode" && film_ts(&n, e.size) && cfg.categories.iter().any(|c| c.name == "Video") { e.cat = intern("Video"); }
 }
 
 /// Untuk banyak file sekaligus, dibagi ke beberapa inti prosesor.

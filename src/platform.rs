@@ -588,45 +588,61 @@ mod imp {
         const STORE: windows::core::GUID = windows::core::GUID::from_u128(0xB725F130_47EF_101A_A5F1_02608C9EEBAC);
         const SIZE: PROPERTYKEY = PROPERTYKEY { fmtid: STORE, pid: 12 };
         const DATE: PROPERTYKEY = PROPERTYKEY { fmtid: STORE, pid: 14 };
+        use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, GPS_FASTPROPERTIESONLY};
         const FULL: PROPERTYKEY = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x41CF5AE0_F75A_4806_BD87_59C7D9248EB9), pid: 100 };
         let a = i.GetAttributes(SFGAO_FOLDER | SFGAO_STREAM).unwrap_or_default();
         let dir = a.contains(SFGAO_FOLDER) && !a.contains(SFGAO_STREAM);
         let two: Option<IShellItem2> = i.cast().ok();
+        // Semua keterangan diambil sekali jalan dari catatan cepat Windows; yang tidak ada di situ baru ditanyakan ke HP satu per satu.
+        let quick: Option<IPropertyStore> = two.as_ref().and_then(|t| t.GetPropertyStore(GPS_FASTPROPERTIESONLY).ok());
+        let fast = |k: &PROPERTYKEY| quick.as_ref().and_then(|q| q.GetValue(k).ok()).filter(|v| !v.is_empty());
         // Nama lengkap dengan akhirannya, walaupun Windows disetel menyembunyikan akhiran.
-        let full = two.as_ref().and_then(|t| t.GetString(&FULL).ok()).and_then(|p| { let s = p.to_string().ok(); CoTaskMemFree(Some(p.0 as *const _)); s }).filter(|s| !s.is_empty());
+        let full = fast(&FULL).map(|v| v.to_string()).filter(|s| !s.is_empty())
+            .or_else(|| two.as_ref().and_then(|t| t.GetString(&FULL).ok()).and_then(|p| { let s = p.to_string().ok(); CoTaskMemFree(Some(p.0 as *const _)); s }).filter(|s| !s.is_empty()));
         let name = full.or_else(|| said(i, SIGDN_NORMALDISPLAY))?;
-        let size = if dir { 0 } else { two.as_ref().and_then(|t| t.GetUInt64(&SIZE).ok()).unwrap_or(0) };
-        let mtime = two.as_ref().and_then(|t| t.GetFileTime(&DATE).ok()).and_then(|t| crate::apps::filetime((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64));
+        let size = if dir { 0 } else { fast(&SIZE).and_then(|v| u64::try_from(&v).ok()).or_else(|| two.as_ref().and_then(|t| t.GetUInt64(&SIZE).ok())).unwrap_or(0) };
+        // Tanggal folder tidak pernah ditampilkan, jadi tidak perlu ditanyakan.
+        let mtime = if dir { None } else {
+            fast(&DATE).and_then(|v| { let r = &v.as_raw().Anonymous.Anonymous; (r.vt == 64).then(|| { let t = r.Anonymous.filetime; windows::Win32::Foundation::FILETIME { dwLowDateTime: t.dwLowDateTime, dwHighDateTime: t.dwHighDateTime } }) }).or_else(|| two.as_ref().and_then(|t| t.GetFileTime(&DATE).ok())).and_then(|t| crate::apps::filetime((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64))
+        };
         Some(crate::hp::Thing { key: key_of(i)?, home: home.clone(), name, dir, size, mtime })
     }
     unsafe fn inside_of(i: &IShellItem) -> windows::core::Result<Vec<IShellItem>> {
         let mut v = vec![];
+        walk(i, &mut |x| { v.push(x); true })?;
+        Ok(v)
+    }
+    /// Isi sebuah folder, satu per satu begitu dikirim HP. Berhenti kalau f menjawab false.
+    unsafe fn walk(i: &IShellItem, f: &mut dyn FnMut(IShellItem) -> bool) -> windows::core::Result<()> {
         let e: IEnumShellItems = match i.BindToHandler(None, &BHID_EnumItems) {
             Ok(e) => e,
             Err(_) => {
                 // Jalur lama, untuk perangkat yang tidak mendukung cara di atas.
-                let f: IShellFolder = i.BindToHandler(None, &BHID_SFObject)?;
+                let d: IShellFolder = i.BindToHandler(None, &BHID_SFObject)?;
                 let mut l = None;
-                f.EnumObjects(HWND::default(), (SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0) as u32, &mut l).ok()?;
-                let Some(l) = l else { return Ok(v) };
+                d.EnumObjects(HWND::default(), (SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0) as u32, &mut l).ok()?;
+                let Some(l) = l else { return Ok(()) };
                 let home = SHGetIDListFromObject(i)?;
-                loop {
+                let mut more = true;
+                while more {
                     let mut b = [std::ptr::null_mut(); 1];
                     let mut n = 0u32;
                     let _ = l.Next(&mut b, Some(&mut n));
-                    if n == 0 { CoTaskMemFree(Some(home as *const _)); return Ok(v); }
+                    if n == 0 { break; }
                     let whole = ILCombine(Some(home), Some(b[0]));
-                    if let Ok(x) = SHCreateItemFromIDList::<IShellItem>(whole) { v.push(x); }
+                    if let Ok(x) = SHCreateItemFromIDList::<IShellItem>(whole) { more = f(x); }
                     ILFree(Some(whole));
                     CoTaskMemFree(Some(b[0] as *const _));
                 }
+                CoTaskMemFree(Some(home as *const _));
+                return Ok(());
             }
         };
         loop {
             let (mut b, mut n) = ([const { None }; 32], 0u32);
             let r = e.Next(&mut b, Some(&mut n));
-            v.extend(b.into_iter().take(n as usize).flatten());
-            if n == 0 || r.is_err() { return Ok(v); }
+            for x in b.into_iter().take(n as usize).flatten() { if !f(x) { return Ok(()); } }
+            if n == 0 || r.is_err() { return Ok(()); }
         }
     }
     unsafe fn item_of(k: &crate::hp::Key) -> windows::core::Result<IShellItem> {
@@ -646,10 +662,12 @@ mod imp {
     }
 
     pub fn phone_list(k: &crate::hp::Key) -> Result<Vec<crate::hp::Thing>, String> {
-        unsafe {
-            let v = item_of(k).and_then(|i| inside_of(&i)).map_err(|_| "Pastikan kabelnya terpasang dan HP tidak terkunci, lalu klik tombol baca ulang di kanan atas.".to_string())?;
-            Ok(v.iter().filter_map(|i| thing(i, k)).collect())
-        }
+        let mut v = vec![];
+        phone_walk(k, &mut |x| { v.push(x); true })?;
+        Ok(v)
+    }
+    pub fn phone_walk(k: &crate::hp::Key, f: &mut dyn FnMut(crate::hp::Thing) -> bool) -> Result<(), String> {
+        unsafe { item_of(k).and_then(|i| walk(&i, &mut |x| thing(&x, k).is_none_or(&mut *f))).map_err(|_| "Pastikan kabelnya terpasang dan HP tidak terkunci, lalu klik tombol baca ulang di kanan atas.".to_string()) }
     }
 
     /// Menyalin satu file atau folder dari HP. Nama yang sudah ada tidak ditimpa.
@@ -1011,6 +1029,7 @@ mod imp {
     pub fn phones() -> Vec<crate::hp::Thing> { std::env::var_os("RAPIIN_HP").and_then(|p| fake(Path::new(&p))).into_iter().collect() }
     fn real(k: &crate::hp::Key) -> PathBuf { PathBuf::from(String::from_utf8_lossy(k).into_owned()) }
     pub fn phone_list(k: &crate::hp::Key) -> Result<Vec<crate::hp::Thing>, String> { Ok(std::fs::read_dir(real(k)).map_err(|e| e.to_string())?.flatten().filter_map(|e| fake(&e.path())).collect()) }
+    pub fn phone_walk(k: &crate::hp::Key, f: &mut dyn FnMut(crate::hp::Thing) -> bool) -> Result<(), String> { for x in phone_list(k)? { if !f(x) { break; } } Ok(()) }
     pub fn phone_copy(x: &crate::hp::Thing, to: &Path) -> Result<(), String> { crate::shift::copy_any(&real(&x.key), to, &std::sync::atomic::AtomicBool::new(false)).map(|_| ()) }
     pub fn phone_put(p: &Path, k: &crate::hp::Key) -> Result<(), String> { crate::shift::copy_any(p, &real(k), &std::sync::atomic::AtomicBool::new(false)).map(|_| ()) }
     pub fn phone_space(_: &crate::hp::Key) -> Option<(u64, u64)> { Some((113 << 30, 478 << 30)) }

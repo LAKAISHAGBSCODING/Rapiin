@@ -2,12 +2,11 @@
 
 use super::more::{controls, modal, Toast};
 use super::*;
-use crate::hp::{kind, Ask, Fetch, Key, Link, Pics, Scan, Tell, Thing, Tray};
+use crate::hp::{kind, slot, Book, KINDS, Sums, Ask, Fetch, Key, Link, Pics, Scan, Tell, Thing, Tray};
 use crate::player::{self, Player};
 use std::collections::HashSet;
 
 const ORDER: [&str; 4] = ["Terbaru", "Terlama", "Terbesar", "Nama A-Z"];
-const KINDS: [&str; 8] = ["Foto", "Video", "Screenshot", "Audio", "Dokumen", "Aplikasi", "Arsip", "Lainnya"];
 
 /// Yang tampil di galeri: gambar dan video.
 fn seen(k: &str) -> bool { matches!(k, "Foto" | "Video" | "Screenshot") }
@@ -31,10 +30,18 @@ pub struct Phone {
     folder: bool,
     items: Option<Result<Vec<Thing>, String>>,
     ask: u64,
-    all: Vec<Thing>,
-    scan: Option<Scan>,
-    /// Isi HP berubah, jadi galerinya perlu dikumpulkan ulang
+    book: Book,
+    /// Pembacaan ulang yang belum selesai; catatan lama tetap dipakai sampai yang baru lengkap
+    next: Option<Book>,
+    /// Yang sedang dibaca ulang cuma folder ini
+    part: Option<String>,
+    /// Catatannya dari pembukaan sebelumnya, belum dicocokkan
     old: bool,
+    scan: Option<Scan>,
+    /// Lewati folder yang isinya cuma satu folder, selama sedang menyaring
+    skip: bool,
+    /// Kedalaman tempat-tempat yang dilewati, supaya Kembali tidak mengulang folder yang dilompati
+    hops: Vec<usize>,
     fresh: f64,
     top: bool,
     sel: HashSet<Key>,
@@ -61,7 +68,7 @@ pub struct Phone {
 
 impl Phone {
     pub fn new(ctx: &egui::Context) -> Self {
-        Phone { link: Link::start(ctx), pics: Pics::new(ctx), list: vec![], space: HashMap::new(), at: vec![], folder: false, items: None, ask: 0, all: vec![], scan: None, old: false, fresh: 0.0, top: true, sel: HashSet::new(), kind: None, order: 0, shown: vec![], tally: vec![], stale: true, bag: (vec![], false), clip: (vec![], false), going: None, stop: Default::default(), erase: None, name: None, look: None, guest: None }
+        Phone { link: Link::start(ctx), pics: Pics::new(ctx), list: vec![], space: HashMap::new(), at: vec![], folder: false, items: None, ask: 0, book: Book::default(), next: None, part: None, old: false, scan: None, skip: false, hops: vec![], fresh: 0.0, top: true, sel: HashSet::new(), kind: None, order: 0, shown: vec![], tally: vec![], stale: true, bag: (vec![], false), clip: (vec![], false), going: None, stop: Default::default(), erase: None, name: None, look: None, guest: None }
     }
     fn load(&mut self) {
         self.ask += 1;
@@ -70,10 +77,53 @@ impl Phone {
     }
     fn gather(&mut self, ctx: &egui::Context) {
         let Some(x) = self.at.first() else { return };
-        self.scan = Some(Scan::start(ctx, x));
-        (self.all, self.sel, self.old, self.stale, self.fresh) = (vec![], HashSet::new(), false, true, 0.0);
+        self.scan = Some(Scan::start(ctx, x.key.clone(), None));
+        self.part = None;
+        self.next = (!self.book.all.is_empty()).then(Book::default);
+        (self.stale, self.fresh) = (true, 0.0);
     }
-    fn source(&self) -> &[Thing] { if self.folder { match &self.items { Some(Ok(v)) => v, _ => &[] } } else { &self.all } }
+    /// Cuma folder yang sedang dibuka yang berubah, jadi cuma itu yang dibaca ulang.
+    fn gather_here(&mut self, ctx: &egui::Context) {
+        if self.scan.is_some() || !self.folder || self.at.len() < 2 { return self.gather(ctx); }
+        let at = self.spot();
+        self.scan = Some(Scan::start(ctx, self.at[self.at.len() - 1].key.clone(), Some(at.clone())));
+        (self.part, self.next) = (Some(at), Some(Book::default()));
+    }
+    /// Penunjuk dari catatan lama diganti dengan yang baru dibaca. None kalau file itu belum terbaca lagi.
+    fn sure(&self, v: Vec<Thing>) -> Option<Vec<Thing>> {
+        if !self.old || self.folder { return Some(v); }
+        self.next.as_ref()?.same(&self.book, &v)
+    }
+    fn source(&self) -> &[Thing] { if self.folder { match &self.items { Some(Ok(v)) => v, _ => &[] } } else { &self.book.all } }
+    fn back(&mut self) {
+        while self.hops.last().is_some_and(|h| *h >= self.at.len()) { self.hops.pop(); }
+        let k = self.hops.pop().unwrap_or(self.at.len() - 1).max(2);
+        self.skip = false;
+        self.at.truncate(k);
+        self.load();
+    }
+    /// Tempat folder yang sedang dibuka, seperti dicatat di Book.
+    fn spot(&self) -> String { self.at.iter().skip(1).map(|x| x.name.to_lowercase()).collect::<Vec<_>>().join("/") }
+    /// Jumlah file dan ukuran pilihan ini, termasuk isi foldernya. Kalau sedang menyaring, hanya jenis itu.
+    fn weigh(&self, v: &[Thing]) -> (usize, u64) {
+        let at = self.spot();
+        v.iter().fold((0, 0), |a, x| { let b = if x.dir { self.book.sums(&joined(&at, &x.name)).map_or((0, 0), |s| total(s, self.kind)) } else { (1, x.size) }; (a.0 + b.0, a.1 + b.1) })
+    }
+    /// Jumlah yang dipilih, foldernya, file di dalamnya, dan ukurannya.
+    fn gist(&self) -> (usize, usize, usize, u64) {
+        let (v, at) = (self.source(), self.spot());
+        self.shown.iter().map(|&i| &v[i]).filter(|x| self.sel.contains(&x.key)).fold((0, 0, 0, 0), |a, x| {
+            let b = if x.dir { self.book.sums(&joined(&at, &x.name)).map_or((0, 0), |s| total(s, self.kind)) } else { (1, x.size) };
+            (a.0 + 1, a.1 + x.dir as usize, a.2 + b.0, a.3 + b.1)
+        })
+    }
+    /// Sedang menyaring: yang dikerjakan hanya jenis itu, bukan seluruh foldernya. None kalau isi HP belum selesai dibaca.
+    fn spread(&self, v: Vec<Thing>) -> Option<Vec<Thing>> {
+        let Some(k) = self.kind.filter(|_| self.folder && v.iter().any(|x| x.dir)) else { return self.sure(v) };
+        if self.scan.is_some() || self.old { return None; }
+        let at = self.spot();
+        Some(v.into_iter().flat_map(|x| if x.dir { self.book.under(&joined(&at, &x.name), k) } else { vec![x] }).collect())
+    }
     pub fn on(&self, name: &str) -> bool { self.at.first().is_some_and(|x| x.name == name) }
     pub fn room(&self, name: &str) -> Option<(u64, u64)> { self.space.get(name).copied() }
     pub fn working(&self) -> bool { self.going.is_some() }
@@ -94,22 +144,28 @@ impl Phone {
     }
     fn arrange(&mut self) {
         if !std::mem::take(&mut self.stale) { return; }
-        let v = self.source();
-        let mut m: HashMap<&'static str, (usize, u64)> = HashMap::new();
+        let (v, at) = (self.source(), self.spot());
+        let mut m = Sums::default();
         let kinds: Vec<&'static str> = v.iter().map(|x| if x.dir { "" } else { kind(&x.name) }).collect();
-        for (x, k) in v.iter().zip(&kinds) { if !x.dir { let t = m.entry(k).or_default(); t.0 += 1; t.1 += x.size; } }
-        let pick = self.kind.filter(|k| m.contains_key(k));
-        let mut shown: Vec<usize> = (0..v.len()).filter(|&i| match pick { Some(k) => kinds[i] == k, None => self.folder || seen(kinds[i]) }).collect();
+        for (x, k) in v.iter().zip(&kinds) { if !x.dir { let t = &mut m[slot(k)]; t.0 += 1; t.1 += x.size; } }
+        // Di mode folder, hitungannya termasuk isi folder di dalamnya.
+        if self.folder { if let Some(s) = self.book.sums(&at) { for (a, b) in m.iter_mut().zip(s) { if b.0 > a.0 { *a = *b; } } } }
+        let pick = self.kind.filter(|k| self.folder || m[slot(k)].0 > 0);
+        let inside: Vec<(usize, u64)> = v.iter().map(|x| if x.dir { self.book.sums(&joined(&at, &x.name)).map_or((0, 0), |s| total(s, pick)) } else { (1, x.size) }).collect();
+        let mut shown: Vec<usize> = (0..v.len()).filter(|&i| match pick { Some(k) => if v[i].dir { inside[i].0 > 0 } else { kinds[i] == k }, None => self.folder || seen(kinds[i]) }).collect();
         let o = self.order;
-        shown.sort_by(|&a, &b| {
-            let (a, b) = (&v[a], &v[b]);
+        shown.sort_by(|&i, &j| {
+            let (a, b) = (&v[i], &v[j]);
             let name = || a.name.to_lowercase().cmp(&b.name.to_lowercase());
-            b.dir.cmp(&a.dir).then_with(|| if a.dir { name() } else { match o { 0 => b.mtime.cmp(&a.mtime), 1 => a.mtime.cmp(&b.mtime), 2 => b.size.cmp(&a.size), _ => name() }.then_with(name) })
+            b.dir.cmp(&a.dir).then_with(|| match o { 2 => inside[j].1.cmp(&inside[i].1), _ if a.dir => name(), 0 => b.mtime.cmp(&a.mtime), 1 => a.mtime.cmp(&b.mtime), _ => name() }.then_with(name))
         });
-        self.tally = KINDS.iter().filter_map(|k| m.get(k).map(|t| (*k, t.0, t.1))).collect();
+        self.tally = KINDS.iter().zip(&m).filter(|(k, t)| t.0 > 0 || pick == Some(**k)).map(|(k, t)| (*k, t.0, t.1)).collect();
         (self.kind, self.shown) = (pick, shown);
     }
 }
+
+fn joined(at: &str, name: &str) -> String { let n = name.to_lowercase(); if at.is_empty() { n } else { format!("{at}/{n}") } }
+fn total(s: &Sums, k: Option<&str>) -> (usize, u64) { match k { Some(k) => s[slot(k)], None => s.iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)) } }
 
 impl App {
     /// Dari menu kiri: buka tab HP ini.
@@ -120,7 +176,10 @@ impl App {
         let p = &mut self.more.phone;
         if p.on(name) { return; }
         let Some(x) = p.list.iter().find(|x| x.name == name).cloned() else { return };
-        (p.at, p.folder, p.kind) = (vec![x], false, None);
+        let old = Book::open(&x.key);
+        p.hops.clear();
+        (p.at, p.folder, p.kind, p.old) = (vec![x], false, None, old.is_some());
+        (p.book, p.next) = (old.unwrap_or_default(), None);
         let ctx = self.more.ctx.clone();
         self.more.phone.gather(&ctx);
         self.more.phone.load();
@@ -131,7 +190,7 @@ impl App {
         let p = &mut self.more.phone;
         p.at.clear();
         (p.scan, p.items, p.erase, p.name) = (None, None, None, None);
-        (p.all, p.shown) = (vec![], vec![]);
+        (p.book, p.next, p.shown) = (Book::default(), None, vec![]);
         p.sel.clear();
         self.phone_close_look();
     }
@@ -149,13 +208,18 @@ impl App {
         let p = &mut self.more.phone;
         if let Some(s) = &p.scan {
             let done;
-            let was = p.all.len();
-            loop { match s.rx.try_recv() { Ok(v) => p.all.extend(v), Err(e) => { done = e == std::sync::mpsc::TryRecvError::Disconnected; break; } } }
-            if done { p.scan = None; }
+            let was = p.book.all.len();
+            loop { match s.rx.try_recv() { Ok((at, v)) => p.next.as_mut().unwrap_or(&mut p.book).add(at, v), Err(e) => { done = e == std::sync::mpsc::TryRecvError::Disconnected; break; } } }
+            if done {
+                let whole = p.scan.take().is_some_and(|s| s.whole.load(Ordering::Acquire));
+                // HP tercabut di tengah jalan: catatan lama lebih baik daripada yang separuh.
+                match (p.next.take(), p.part.take()) { (Some(b), Some(at)) if whole => p.book.swap(&at, b), (Some(b), None) if whole => (p.book, p.old) = (b, false), _ => {} }
+                if whole && !p.old { if let Some(x) = p.at.first() { p.book.save(&x.key); } }
+            }
             // Selagi dibaca, susunannya disegarkan sesekali saja dan tidak saat kamu sedang menggulir atau memilih.
             let calm = p.top && p.sel.is_empty() && p.look.is_none();
-            if !p.folder && (done || (p.all.len() > was && (p.shown.is_empty() || (calm && now - p.fresh > 1.5)))) { (p.stale, p.fresh) = (true, now); }
-            else if p.all.len() > was { ctx.request_repaint_after(std::time::Duration::from_millis(1500)); }
+            if done || (p.book.all.len() > was && ((p.shown.is_empty() && !p.folder) || (calm && now - p.fresh > 1.0))) { (p.stale, p.fresh) = (true, now); }
+            else if p.book.all.len() > was { ctx.request_repaint_after(std::time::Duration::from_millis(1500)); }
         }
         while let Ok(t) = self.more.phone.link.rx.try_recv() {
             let p = &mut self.more.phone;
@@ -178,6 +242,13 @@ impl App {
                     // Penyimpanannya cuma satu: langsung masuk.
                     if let (1, Ok([one])) = (p.at.len(), r.as_deref()) { if one.dir { let one = one.clone(); p.at.push(one); p.load(); continue; } }
                     (p.items, p.stale) = (Some(r), true);
+                    // Sedang menyaring dan isinya cuma satu folder: langsung masuk, tidak perlu diklik satu-satu.
+                    if p.skip && p.scan.is_none() {
+                        p.arrange();
+                        let one = match (&p.items, &p.shown[..]) { (Some(Ok(v)), [i]) if v[*i].dir => Some(v[*i].clone()), _ => None };
+                        if let Some(x) = one { p.at.push(x); p.load(); continue; }
+                    }
+                    p.skip = false;
                 },
                 Tell::Going(a, b, n) => if let Some(g) = &mut p.going { (g.0, g.1) = (a, b); g.2 = std::path::Path::new(&n).file_name().map_or(n.clone(), |x| x.to_string_lossy().into_owned()); },
                 Tell::Done(verb, ok, bad, to) => {
@@ -190,9 +261,17 @@ impl App {
                     p.sel.clear();
                     match verb {
                         "disalin" => {}
-                        "dihapus dari HP" | "dipindahkan" => { let gone: HashSet<Key> = ok.into_iter().collect(); p.all.retain(|x| !gone.contains(&x.key)); p.stale = true; if p.folder { p.load(); } }
+                        "dihapus dari HP" | "dipindahkan" => if n > 0 {
+                            let at = p.spot();
+                            let gone: HashSet<Key> = ok.into_iter().collect();
+                            let dirs: Vec<String> = match &p.items { Some(Ok(v)) => v.iter().filter(|x| x.dir && gone.contains(&x.key)).map(|x| joined(&at, &x.name)).collect(), _ => vec![] };
+                            p.book.forget(&gone, &dirs);
+                            if let Some(b) = &mut p.next { b.forget(&gone, &dirs); }
+                            p.stale = true;
+                            if p.folder { p.load(); }
+                        }
                         // Nama atau isinya baru, jadi penunjuknya perlu dibaca lagi.
-                        _ => { p.old = true; p.load(); if !p.folder { p.gather(ctx); } }
+                        _ => if n > 0 { if verb != "dikirim ke HP" { p.kind = None; } p.load(); p.gather_here(ctx); }
                     }
                     self.read_disks();
                     let here = self.here();
@@ -206,7 +285,7 @@ impl App {
     pub fn phone_take(&mut self, v: Vec<Thing>, to: PathBuf, away: bool) {
         if v.is_empty() { return; }
         if self.more.phone.going.is_some() { self.more.toast = Toast::new("Tunggu pekerjaan HP yang sedang berjalan selesai dulu".into(), vec![]); return; }
-        let need: u64 = v.iter().map(|x| x.size).sum();
+        let need = self.more.phone.weigh(&v).1;
         if let Some((free, _)) = platform::space(&to) { if need + (200 << 20) > free { self.more.toast = Toast::new(format!("Ruang di laptop tidak cukup. Butuh {}, sisa {}", human(need), human(free)), vec![]); return; } }
         let p = &mut self.more.phone;
         let stop = p.begin(v.len(), v[0].name.clone(), if away { "Memindahkan" } else { "Menyalin" });
@@ -217,10 +296,17 @@ impl App {
     fn phone_paste(&mut self) {
         let say = |t: &str| Toast::new(t.into(), vec![]);
         let Some((v, _)) = platform::clip_get() else { self.more.toast = say("Salin dulu filenya di tab laptop dengan Ctrl+C"); return };
+        self.phone_put(v, None);
+    }
+
+    /// Kirim file laptop ke folder HP ini, atau ke folder yang sedang dibuka.
+    pub fn phone_put(&mut self, v: Vec<PathBuf>, to: Option<Key>) {
+        let say = |t: &str| Toast::new(t.into(), vec![]);
         let p = &mut self.more.phone;
-        if !p.folder || p.at.len() < 2 { self.more.toast = say("Pilih Folder di atas, buka folder tujuannya di HP, lalu Ctrl+V"); return; }
+        if v.is_empty() { return; }
+        if to.is_none() && (!p.folder || p.at.len() < 2) { self.more.toast = say("Di tab HP pilih Folder, buka folder tujuannya, lalu coba lagi"); return; }
         if p.going.is_some() { self.more.toast = say("Tunggu pekerjaan HP yang sedang berjalan selesai dulu"); return; }
-        let k = p.at[p.at.len() - 1].key.clone();
+        let k = to.unwrap_or_else(|| p.at[p.at.len() - 1].key.clone());
         let stop = p.begin(v.len(), v[0].file_name().unwrap_or_default().to_string_lossy().into_owned(), "Mengirim ke HP");
         let _ = p.link.tx.send(Ask::Put(v, k, stop));
     }
@@ -240,7 +326,7 @@ impl App {
     }
 
     fn phone_keys(&mut self, ctx: &egui::Context) {
-        if self.more.busy_window() || self.report.is_some() || ctx.wants_keyboard_input() || ctx.is_context_menu_open() { return; }
+        if self.more.quiet || self.more.busy_window() || self.report.is_some() || ctx.wants_keyboard_input() || ctx.is_context_menu_open() { return; }
         use egui::{Event, Key as K, Modifiers};
         let (copy, cut, up, all, del, esc) = ctx.input_mut(|i| (
             i.events.iter().any(|e| matches!(e, Event::Copy)), i.events.iter().any(|e| matches!(e, Event::Cut)),
@@ -252,11 +338,20 @@ impl App {
         if all { let v: HashSet<Key> = { let s = p.source(); p.shown.iter().map(|&i| s[i].key.clone()).collect() }; p.sel = v; }
         if copy || cut { let v = p.picked(); self.phone_clip(v, cut); }
         let p = &mut self.more.phone;
-        if del && p.going.is_none() { let v = p.picked(); if !v.is_empty() { p.erase = Some(v); } }
-        if esc { if !p.sel.is_empty() { p.sel.clear(); } else if p.folder && p.at.len() > 2 { p.at.pop(); p.load(); } }
+        if del && p.going.is_none() { let v = p.picked(); if !v.is_empty() { if let Some(v) = self.phone_spread(v) { self.more.phone.erase = Some(v); } } }
+        let p = &mut self.more.phone;
+        if esc { if !p.sel.is_empty() { p.sel.clear(); } else if p.folder && p.at.len() > 2 { p.back(); } }
+    }
+
+    /// Folder yang dipilih saat menyaring diganti dengan file sejenis di dalamnya.
+    fn phone_spread(&mut self, v: Vec<Thing>) -> Option<Vec<Thing>> {
+        let v = self.more.phone.spread(v);
+        if v.is_none() { self.more.toast = Toast::new("Isi HP masih dibaca, tunggu sebentar lalu coba lagi".into(), vec![]); }
+        v.filter(|v| !v.is_empty())
     }
 
     fn phone_clip(&mut self, v: Vec<Thing>, cut: bool) {
+        let Some(v) = self.phone_spread(v) else { return };
         if v.is_empty() { return; }
         platform::clip_clear();
         self.more.toast = Toast::new(format!("{} item dari HP {}. Buka folder di tab laptop, lalu Ctrl+V", num(v.len()), if cut { "siap dipindah" } else { "disalin" }), vec![]);
@@ -264,15 +359,17 @@ impl App {
     }
 
     pub fn phone_page(&mut self, ui: &mut Ui) {
-        self.tab_bar(ui);
+        if !self.more.barred { self.tab_bar(ui); }
         if self.tab != Tab::Phone { return; }
+        // Panel sempit saat berdampingan: keterangan yang kurang perlu disembunyikan.
+        let slim = ui.available_width() < 660.0;
         let ctx = ui.ctx().clone();
         if self.more.phone.at.is_empty() { ui.add_space(90.0); ui.vertical_centered(|ui| ui.heading("HP tidak tersambung")); return; }
         // Nomor urut di "shown" harus selalu cocok dengan daftarnya, kalau tidak file yang salah bisa kepilih.
         self.more.phone.arrange();
         self.phone_keys(&ctx);
         let (mut up, mut into, mut again, mut take, mut erase, mut name, mut look, mut clip) = (None, None, false, None, None, None, None, None);
-        let mut paste = false;
+        let (mut paste, mut drag, mut drop) = (false, None, None);
         let p = &mut self.more.phone;
         p.arrange();
         let free = p.going.is_none();
@@ -282,7 +379,6 @@ impl App {
             if segmented(ui, &mut f, &[(false, "Galeri"), (true, "Folder")], 78.0) {
                 (p.folder, p.kind, p.stale) = (f, None, true);
                 p.sel.clear();
-                if !f && p.old { p.gather(&ctx); }
                 p.arrange();
             }
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -290,44 +386,46 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 again = ui.add(Button::new(RichText::new(ic::ARROWS_CLOCKWISE).size(16.0).color(accent())).frame(false)).on_hover_text("Baca ulang").clicked();
                 if !p.shown.is_empty() {
-                    dropdown(ui, ic::ARROWS_DOWN_UP, ORDER[p.order], false, |ui| for (k, t) in ORDER.iter().enumerate() { if menu_item(ui, "", t, p.order == k) { (p.order, p.stale) = (k, true); ui.close_menu(); } });
+                    dropdown(ui, ic::ARROWS_DOWN_UP, if slim { "" } else { ORDER[p.order] }, false, |ui| for (k, t) in ORDER.iter().enumerate() { if menu_item(ui, "", t, p.order == k) { (p.order, p.stale) = (k, true); ui.close_menu(); } });
                     if !p.folder || p.at.len() > 1 {
                         let all = p.sel.len() >= p.shown.len();
-                        if ui.add(Button::new(RichText::new(if all { "Batal pilih semua" } else { "Pilih semua" }).color(accent())).frame(false)).clicked() { let v: HashSet<Key> = if all { HashSet::new() } else { let s = p.source(); p.shown.iter().map(|&i| s[i].key.clone()).collect() }; p.sel = v; }
+                        if ui.add(Button::new(if slim { RichText::new(ic::CHECKS).size(17.0) } else { RichText::new(if all { "Batal pilih semua" } else { "Pilih semua" }) }.color(accent())).frame(false)).on_hover_text("Ctrl+A").clicked() { let v: HashSet<Key> = if all { HashSet::new() } else { let s = p.source(); p.shown.iter().map(|&i| s[i].key.clone()).collect() }; p.sel = v; }
                     }
                 }
-                if p.folder && p.at.len() > 1 && ui.add_enabled(free, Button::new(RichText::new("Folder baru").color(accent())).frame(false)).clicked() { name = Some(None); }
+                if p.folder && p.at.len() > 1 && ui.add_enabled(free, Button::new(if slim { RichText::new(ic::FOLDER_PLUS).size(17.0) } else { RichText::new("Folder baru") }.color(accent())).frame(false)).on_hover_text("Folder baru").clicked() { name = Some(None); }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if p.folder {
                         let n = p.at.len();
                         // Jalur yang panjang: bagian depannya disembunyikan.
-                        let from = n.saturating_sub(3).max(1.min(n - 1));
+                        let from = n.saturating_sub(if slim { 1 } else { 3 }).max(1.min(n - 1));
+                        if slim && n > 2 && ui.add(Button::new(RichText::new(ic::CARET_LEFT).size(16.0).color(accent())).frame(false)).on_hover_text("Kembali (Esc)").clicked() { up = Some(0); }
                         for (k, x) in p.at.iter().enumerate().skip(from) {
                             if k > from { ui.label(RichText::new(ic::CARET_RIGHT).size(11.0).color(muted())); }
-                            let mut t: String = x.name.chars().take(20).collect();
-                            if k == from && k > 1 { t = format!("... {t}"); }
+                            let mut t: String = x.name.chars().take(if slim { 14 } else { 20 }).collect();
+                            if k == from && k > 1 && !slim { t = format!("... {t}"); }
                             if ui.add(Button::new(if k + 1 == n { bold(t) } else { RichText::new(t).color(accent()) }).frame(false)).clicked() && k + 1 < n { up = Some(k + 1); }
                         }
                     } else {
                         let s = p.source();
                         let size: u64 = p.shown.iter().map(|&i| s[i].size).sum();
-                        let t = if p.scan.is_some() { format!("Membaca HP... {} file", num(p.all.len())) } else { format!("{} file, {}", num(p.shown.len()), human(size)) };
+                        let t = if p.scan.is_some() && !p.old && p.next.is_none() { format!("Membaca HP... {} file", num(p.book.all.len())) } else { format!("{} file, {}", num(p.shown.len()), human(size)) };
                         ui.add(egui::Label::new(RichText::new(t).size(13.0).color(muted())).truncate());
                     }
                 });
             });
         });
-        if p.tally.len() > 1 || (!p.folder && !p.tally.is_empty()) {
+        if !p.tally.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                let all = if p.folder { p.source().len() } else { p.tally.iter().filter(|x| seen(x.0)).map(|x| x.1).sum() };
+                let all: usize = p.tally.iter().filter(|x| p.folder || seen(x.0)).map(|x| x.1).sum();
                 for (k, n, size) in std::iter::once((None, all, 0)).chain(p.tally.clone().into_iter().map(|x| (Some(x.0), x.1, x.2))) {
                     let on = p.kind == k;
                     let r = ui.add(Button::new(RichText::new(format!("{} {}", k.unwrap_or("Semua"), num(n))).size(13.0).color(if on { Color32::WHITE } else { ink() })).fill(if on { solid() } else { fill() }).min_size(egui::vec2(0.0, 28.0)));
                     let r = if size > 0 { r.on_hover_text(human(size)) } else { r };
                     if r.clicked() { (p.kind, p.stale) = (k, true); p.sel.clear(); }
                 }
+                if p.folder && p.scan.is_some() && p.next.is_none() { ui.label(RichText::new("Masih menghitung isi HP...").size(13.0).color(muted())); }
             });
         }
         if let Some((a, b, n, verb)) = &p.going {
@@ -359,6 +457,10 @@ impl App {
                 None => say(ui, "Membaca isi HP...", "HP lebih lambat dibaca daripada laptop, folder besar bisa agak lama."),
                 Some(Err(e)) => say(ui, "Isi HP tidak bisa dibaca", e),
                 _ if shut => say(ui, LOCKED.0, LOCKED.1),
+                _ if p.kind.is_some() => {
+                    let k = p.kind.unwrap_or("").to_lowercase();
+                    if p.scan.is_some() { say(ui, &format!("Mencari folder yang ada {k}-nya..."), "Muncul sedikit demi sedikit selagi HP dibaca.") } else { say(ui, &format!("Tidak ada {k} di sini"), "Pilih Semua di atas untuk melihat isi lainnya.") }
+                }
                 _ => say(ui, "Folder ini kosong", "Salin file di tab laptop, lalu Ctrl+V di sini untuk mengirimnya ke HP."),
             } }
             else if shut { say(ui, LOCKED.0, LOCKED.1) }
@@ -366,20 +468,23 @@ impl App {
             else { say(ui, "Belum ada foto atau video", "Kalau seharusnya ada, buka kunci HP lalu klik tombol baca ulang di kanan atas.") }
         } else {
             let grid = !p.folder && p.kind.is_none_or(seen);
-            let (cols, w) = if grid { let c = ((area.width() - 4.0) / 156.0).floor().max(2.0); (c as usize, (area.width() - 12.0 - 6.0 * (c - 1.0)) / c) } else { (1, area.width() - 10.0) };
+            let (cols, w) = if grid { let c = ((area.width() - 4.0) / if slim { 120.0 } else { 156.0 }).floor().max(2.0); (c as usize, (area.width() - 12.0 - 6.0 * (c - 1.0)) / c) } else { (1, area.width() - 10.0) };
             let (h, gap) = if grid { (w, 6.0) } else { (52.0, 0.0) };
             let (mut tg, mut end) = (None, 0.0);
+            let spot = p.spot();
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
-                let out = egui::ScrollArea::vertical().id_salt(("hp", p.folder, p.kind, if p.folder { p.ask } else { 0 })).max_height(area.height()).auto_shrink(false).show_rows(ui, h, p.shown.len().div_ceil(cols), |ui, rows| for row in rows {
+                let out = egui::ScrollArea::vertical().id_salt(("hp", p.folder, p.kind, if p.folder { p.ask } else { 0 })).max_height(area.height()).auto_shrink(false).drag_to_scroll(false).show_rows(ui, h, p.shown.len().div_ceil(cols), |ui, rows| for row in rows {
                     ui.horizontal(|ui| for at in (row * cols..p.shown.len()).take(cols) {
                         let i = p.shown[at];
-                        let x = if p.folder { match &p.items { Some(Ok(v)) => &v[i], _ => return } } else { &p.all[i] };
+                        let x = if p.folder { match &p.items { Some(Ok(v)) => &v[i], _ => return } } else { &p.book.all[i] };
                         let on = p.sel.contains(&x.key);
                         let k = if x.dir { "" } else { kind(&x.name) };
-                        let (r, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(w, h), if root { egui::Sense::click() } else { egui::Sense::click_and_drag() });
+                        if resp.drag_started_by(egui::PointerButton::Primary) { drag = Some(if p.sel.contains(&x.key) { p.picked() } else { vec![x.clone()] }); }
+                        if x.dir && !root && egui::DragAndDrop::has_payload_of_type::<transfer::Haul>(ui.ctx()) && transfer::landing(ui, r) { drop = Some(x.key.clone()); }
                         let low = x.name.to_lowercase();
-                        let pic = if seen(k) { p.pics.get(&x.key) } else { None };
+                        let pic = if seen(k) { p.pics.get(x) } else { None };
                         let hot = ui.rect_contains_pointer(r);
                         let mut tick = None;
                         if grid {
@@ -394,6 +499,8 @@ impl App {
                                 }
                                 None => seni::sheet(ui, egui::Rect::from_center_size(r.center(), egui::vec2(60.0, 60.0)), ext_of(&low), k, dye(k)),
                             }
+                            let shift = if on || picking || hot { 36.0 } else { 10.0 };
+                            if pic.is_none() { more::put(ui, ui.painter(), &*x.name, 12.5, muted(), egui::pos2(r.left() + shift, r.top() + 11.0), r.width() - 10.0 - shift); }
                             if k == "Video" {
                                 ui.painter().circle_filled(r.center(), 19.0, Color32::from_black_alpha(120));
                                 ui.painter().text(r.center() + egui::vec2(1.0, 0.0), egui::Align2::CENTER_CENTER, fi::PLAY, full(17.0), Color32::WHITE);
@@ -416,9 +523,14 @@ impl App {
                             else if x.dir { seni::folder(ui, b, side::AMBER); }
                             else if let Some(t) = &pic { let s = t.size_vec2(); egui::Image::new(t).corner_radius(5).paint_at(ui, egui::Rect::from_center_size(b.center(), s * (b.width() / s.x).min(b.height() / s.y))); }
                             else { seni::sheet(ui, b, ext_of(&low), k, dye(k)); }
-                            more::put(ui, ui.painter(), &*x.name, 14.5, ink(), egui::pos2(r.left() + 94.0, r.center().y - 9.0), r.width() - 340.0);
-                            if x.size > 0 { ui.painter().text(egui::pos2(r.right() - 130.0, r.center().y), egui::Align2::RIGHT_CENTER, human(x.size), egui::FontId::proportional(14.0), ink()); }
-                            ui.painter().text(egui::pos2(r.right() - 10.0, r.center().y), egui::Align2::RIGHT_CENTER, if x.dir { ic::CARET_RIGHT.to_string() } else { date(x.mtime) }, egui::FontId::proportional(13.0), muted());
+                            more::put(ui, ui.painter(), &*x.name, 14.5, ink(), egui::pos2(r.left() + 94.0, r.center().y - 9.0), r.width() - if slim { 190.0 } else { 340.0 });
+                            // Isi folder ini, atau hanya jenis yang sedang dipilih.
+                            if let Some((n, size)) = p.book.sums(&joined(&spot, &x.name)).filter(|_| x.dir).map(|s| total(s, p.kind)).filter(|t| t.0 > 0) {
+                                if !slim { ui.painter().text(egui::pos2(r.right() - 130.0, r.center().y), egui::Align2::RIGHT_CENTER, format!("{} {}", num(n), p.kind.filter(|k| *k != "Lainnya").unwrap_or("file").to_lowercase()), egui::FontId::proportional(13.0), muted()); }
+                                ui.painter().text(egui::pos2(r.right() - 34.0, r.center().y), egui::Align2::RIGHT_CENTER, human(size), egui::FontId::proportional(14.0), ink());
+                            }
+                            if x.size > 0 { ui.painter().text(egui::pos2(r.right() - if slim { 10.0 } else { 130.0 }, r.center().y), egui::Align2::RIGHT_CENTER, human(x.size), egui::FontId::proportional(14.0), ink()); }
+                            ui.painter().text(egui::pos2(r.right() - 10.0, r.center().y), egui::Align2::RIGHT_CENTER, if x.dir { ic::CARET_RIGHT.to_string() } else if slim { String::new() } else { date(x.mtime) }, egui::FontId::proportional(13.0), muted());
                         }
                         if tick.is_some_and(|t| t.clicked()) { tg = Some(x.key.clone()); }
                         else if resp.double_clicked() && !x.dir { tg = Some(x.key.clone()); look = Some(x.clone()); }
@@ -444,25 +556,30 @@ impl App {
         }
         let p = &mut self.more.phone;
         if picking && !p.sel.is_empty() {
-            let v = p.picked();
-            let (size, dirs): (u64, usize) = (v.iter().map(|x| x.size).sum(), v.iter().filter(|x| x.dir).count());
+            let (count, dirs, n, size) = p.gist();
+            let what = if dirs == 0 { format!("{} dipilih", num(count)) } else if let Some(k) = p.kind { format!("{} {} dipilih", num(n), k.to_lowercase()) } else { format!("{} dipilih{}", num(count), if n > 0 { format!(", {} file", num(n)) } else { String::new() }) };
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add_enabled(free, primary("Hapus dari HP...", danger())).clicked() { erase = Some(v.clone()); }
-                if ui.add_enabled(free, primary("Pindahkan ke laptop", solid())).on_hover_text("Disalin dan dicocokkan dulu, baru dihapus dari HP").clicked() { take = Some((v.clone(), true)); }
-                if ui.add_enabled(free, Button::new("Salin ke laptop")).clicked() { take = Some((v.clone(), false)); }
-                if ui.button("Batal pilih").clicked() { p.sel.clear(); }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| { ui.add(egui::Label::new(bold(format!("{} dipilih{}", num(v.len()), if dirs == 0 && size > 0 { format!(", {}", human(size)) } else { String::new() }))).truncate()); });
+                if ui.add_enabled(free, primary(if slim { "Hapus..." } else { "Hapus dari HP..." }, danger())).clicked() { erase = Some(p.picked()); }
+                if ui.add_enabled(free, primary(if slim { "Pindahkan" } else { "Pindahkan ke laptop" }, solid())).on_hover_text("Disalin dan dicocokkan dulu, baru dihapus dari HP").clicked() { take = Some((p.picked(), true)); }
+                if ui.add_enabled(free, Button::new(if slim { "Salin" } else { "Salin ke laptop" })).clicked() { take = Some((p.picked(), false)); }
+                if ui.button(if slim { ic::X } else { "Batal pilih" }).on_hover_text("Batal pilih (Esc)").clicked() { p.sel.clear(); }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| { ui.add(egui::Label::new(bold(format!("{what}{}", if size > 0 { format!(", {}", human(size)) } else { String::new() }))).truncate()); });
             });
         }
-        if let Some(v) = erase { p.erase = Some(v); }
-        if let Some(n) = name { let t = n.as_ref().map_or("Folder baru".into(), |x| x.name.clone()); p.name = Some((n, t, None)); }
-        if let Some(k) = up { p.at.truncate(k); p.load(); }
-        else if let Some(x) = into { p.at.push(x); p.load(); }
-        else if again { p.load(); if !p.folder || shut { p.gather(&ctx); } else { p.old = true; } }
-        if let Some((v, away)) = take { p.bag = (v, away); self.ask_folder(&ctx, 6, if away { "Pindahkan dari HP ke folder" } else { "Salin dari HP ke folder" }); }
+        if let Some(v) = erase { if let Some(v) = self.phone_spread(v) { self.more.phone.erase = Some(v); } }
+        let p = &mut self.more.phone;
+        if let Some(n) = name.and_then(|n: Option<Thing>| match n { Some(x) => Some(p.sure(vec![x])?.pop()), None => Some(None) }) { let t = n.as_ref().map_or("Folder baru".into(), |x| x.name.clone()); p.name = Some((n, t, None)); }
+        if up == Some(0) { p.back(); }
+        else if let Some(k) = up { p.skip = false; p.at.truncate(k); p.load(); }
+        else if let Some(x) = into { p.skip = p.kind.is_some(); p.hops.push(p.at.len()); p.at.push(x); p.load(); }
+        else if again { p.load(); p.gather(&ctx); }
+        if let Some((v, away)) = take.and_then(|(v, a)| Some((self.phone_spread(v)?, a))) { self.more.phone.bag = (v, away); self.ask_folder(&ctx, 6, if away { "Pindahkan dari HP ke folder" } else { "Salin dari HP ke folder" }); }
         if let Some((v, cut)) = clip { self.phone_clip(v, cut); }
         if let Some(x) = look { self.phone_look(&ctx, x); }
         if paste { self.phone_paste(); }
+        // Diseret ke tab laptop yang berdampingan, atau ke folder di menu kiri.
+        if let Some(v) = drag.and_then(|v| self.phone_spread(v)) { egui::DragAndDrop::set_payload(&ctx, transfer::Carry(v, self.tab_id())); }
+        if let Some(k) = drop { if let Some(h) = egui::DragAndDrop::take_payload::<transfer::Haul>(&ctx) { self.phone_put(h.0.clone(), Some(k)); } }
     }
 
     /// Foto, video, atau lagu dari HP, dengan panah untuk pindah ke yang berikutnya.
@@ -496,7 +613,7 @@ impl App {
         let (x, media, waiting, err, since) = (l.x.clone(), matches!(l.kind, "Video" | "Audio"), l.job.is_some(), l.err.clone(), l.since);
         let got = l.job.as_ref().map_or(0, |j| j.arrived());
         let (pos, count) = { let s = more.phone.source(); (more.phone.shown.iter().position(|&i| s[i].key == x.key), more.phone.shown.len()) };
-        let still = l.pic.clone().or_else(|| more.phone.pics.get(&x.key));
+        let still = l.pic.clone().or_else(|| more.phone.pics.get(&x));
         if waiting { ctx.request_repaint_after(std::time::Duration::from_millis(250)); }
         let screen = ctx.screen_rect().size();
         let size = egui::vec2((screen.x * 0.8).min(1100.0), screen.y * 0.7);
@@ -556,8 +673,8 @@ impl App {
             let v: Vec<&Thing> = self.more.phone.shown.iter().map(|&i| &s[i]).collect();
             let next = pos.and_then(|p| if step < 0 { v[..p].iter().rev().find(|x| !x.dir && (seen(kind(&x.name)) || kind(&x.name) == "Audio")).copied() } else { v[p + 1..].iter().find(|x| !x.dir && (seen(kind(&x.name)) || kind(&x.name) == "Audio")).copied() }).cloned();
             if let Some(x) = next { self.phone_look(ctx, x); }
-        } else if erase { self.phone_close_look(); self.more.phone.erase = Some(vec![x]); }
-        else if let Some(away) = take { self.phone_close_look(); self.more.phone.bag = (vec![x], away); self.ask_folder(ctx, 6, if away { "Pindahkan dari HP ke folder" } else { "Salin dari HP ke folder" }); }
+        } else if erase { self.phone_close_look(); if let Some(v) = self.phone_spread(vec![x]) { self.more.phone.erase = Some(v); } }
+        else if let Some(away) = take { self.phone_close_look(); if let Some(v) = self.phone_spread(vec![x]) { self.more.phone.bag = (v, away); self.ask_folder(ctx, 6, if away { "Pindahkan dari HP ke folder" } else { "Salin dari HP ke folder" }); } }
         else if close || hide { self.phone_close_look(); }
     }
 
@@ -566,12 +683,14 @@ impl App {
         if let Some(v) = &p.erase {
             let (mut go, mut no) = (false, false);
             let dirs = v.iter().filter(|x| x.dir).count();
-            let size: u64 = v.iter().map(|x| x.size).sum();
+            let (n, size) = p.weigh(v);
+            let only = p.kind.filter(|_| p.folder && dirs == 0);
             let hide = modal("hapus-hp", ctx, 440.0, |ui| {
                 ui.add(egui::Label::new(bold(if let [x] = &v[..] { format!("Hapus {} dari HP?", transfer::short(std::path::Path::new(&x.name))) } else { format!("Hapus {} item dari HP?", num(v.len())) }).size(20.0)).wrap());
                 ui.add(egui::Label::new(bold("Langsung hilang permanen. HP tidak punya Recycle Bin, jadi tidak bisa dikembalikan.").color(danger())).wrap());
                 let mut t = if size > 0 { format!("{} akan lega. ", human(size)) } else { String::new() };
-                if dirs > 0 { t += &format!("Termasuk {} folder beserta semua isinya. ", num(dirs)); }
+                if dirs > 0 { t += &format!("Termasuk {} folder beserta semua isinya{}. ", num(dirs), if n > 0 { format!(", {} file", num(n)) } else { String::new() }); }
+                if let Some(k) = only { t += &format!("Hanya {} yang dihapus, file lain di foldernya tetap ada. ", k.to_lowercase()); }
                 t += "Kalau masih mungkin dibutuhkan, pakai Pindahkan ke laptop.";
                 ui.add(egui::Label::new(RichText::new(t).color(muted())).wrap());
                 ui.add_space(6.0);

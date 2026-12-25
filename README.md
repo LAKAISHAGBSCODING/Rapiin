@@ -28,6 +28,9 @@ Aplikasi Windows untuk merapikan isi laptop: pindai, kategorikan, dan hapus file
 - Pencarian sampai ke isi dokumen, dan label warna
 - Layar penuh dengan F11
 - HP dan flashdisk muncul sendiri saat dicolok. HP dibuka sebagai tab dan langsung menampilkan galeri foto, video, dan dokumennya; bisa diputar, disalin, dipindah, diganti nama, dan dihapus. Ctrl+C dan Ctrl+V jalan antara tab HP dan tab laptop
+- Isi HP dicatat di laptop (`AppData/Local/Rapiin/hp`), jadi pembukaan berikutnya langsung tampil lalu dicocokkan diam-diam
+- Di mode Folder, pilih jenis seperti Video untuk menampilkan hanya folder yang ada videonya, lengkap dengan jumlah dan ukurannya
+- Dua tab berdampingan (tombol di ujung baris tab, atau Ctrl+\): seret file antar folder laptop, atau antara laptop dan HP
 - Daftar aplikasi terpasang, kapan terakhir dibuka, dan tombol copot
 - Pengingat kalau ruang disk hampir penuh
 - Riwayat penghapusan
@@ -61,6 +64,7 @@ cargo test
 | File | Isi |
 | --- | --- |
 | `src/rules.rs` | Aturan kunci dan kategori |
+| `src/ui/dua.rs` | Dua tab berdampingan |
 | `src/hp.rs` | HP lewat USB dan pemantau flashdisk |
 | `src/dup.rs` | Pencari file yang isinya sama |
 | `src/live.rs`, `src/isi.rs`, `src/shift.rs`, `src/archive.rs` | Pemantau perubahan, isi dokumen, pindah dan salin, arsip |
